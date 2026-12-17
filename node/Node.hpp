@@ -16,6 +16,7 @@
 #include "InetAddress.hpp"
 #include "MAC.hpp"
 #include "Mutex.hpp"
+#include "NatTraversal.hpp"
 #include "Network.hpp"
 #include "NetworkController.hpp"
 #include "Path.hpp"
@@ -361,6 +362,7 @@ class Node : public NetworkController::Sender {
 	volatile int64_t _prngState[2];
 	bool _online;
 	bool _lowBandwidthMode;
+	NatTraversal nat{*this};
 };
 
 }	// namespace ZeroTier

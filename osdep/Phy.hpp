@@ -337,6 +337,13 @@ template <typename HANDLER_PTR_TYPE> class Phy {
 		if (! ZT_PHY_SOCKFD_VALID(s))
 			return (PhySocket*)0;
 
+#ifdef __UNIX_LIKE__
+		if (s >= FD_SETSIZE) {
+			ZT_PHY_CLOSE_SOCKET(s);
+			return nullptr;
+		}
+#endif
+
 		if (bufferSize > 0) {
 			int bs = bufferSize;
 			while (bs >= 65536) {

@@ -37,6 +37,7 @@ set(src_files
     ../node/IncomingPacket.cpp
     ../node/InetAddress.cpp
     ../node/Multicaster.cpp
+    ../node/NatTraversal.cpp
     ../node/Network.cpp
     ../node/NetworkConfig.cpp
     ../node/Node.cpp

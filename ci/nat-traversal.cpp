@@ -1,0 +1,510 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+#include "../node/Node.hpp"
+#include "../node/Peer.hpp"
+#include "../node/Topology.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <random>
+#include <set>
+
+using namespace ZeroTier;
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::abort(); } } while (0)
+
+namespace {
+int64_t now = 10000000;
+const InetAddress rootIP("14.1.1.1/9993");
+const InetAddress servers[] = {"15.1.1.1/3478", "15.1.1.2/19302", "15.1.1.3/19302"};
+
+class Controller : public NetworkController {
+  public:
+	Identity identity;
+	Sender* sender = nullptr;
+	bool isPublic = false;
+	void init(const Identity& id, Sender* s) override
+	{
+		identity = id;
+		sender = s;
+	}
+	void request(uint64_t id, const InetAddress&, uint64_t request, const Identity& member, const Dictionary<ZT_NETWORKCONFIG_METADATA_DICT_CAPACITY>&) override
+	{
+		auto config = std::make_unique<NetworkConfig>();
+		config->networkId = id;
+		config->timestamp = now;
+		config->revision = 1;
+		config->issuedTo = member.address();
+		config->mtu = 1400;
+		if (isPublic) config->type = ZT_NETWORK_TYPE_PUBLIC;
+		config->rules[0].t = ZT_NETWORK_RULE_ACTION_ACCEPT;
+		config->ruleCount = 1;
+		config->com = CertificateOfMembership(now, 3600000, id, member);
+		CHECK(config->com.sign(identity));
+		sender->ncSendConfig(id, request, member.address(), *config, false);
+	}
+};
+
+enum Mapping { Stable, Sequence, Cluster, Random };
+
+// Each external port accepts replies only from the exact destination it contacted.
+struct Router {
+	Mapping mapping;
+	int next;
+	std::mt19937 rng;
+	std::map<std::pair<int64_t, InetAddress>, int> mappings;
+	std::map<std::pair<int, InetAddress>, int64_t> filter;
+	std::set<int> allocated;
+
+	Router(Mapping m, int first) : mapping(m), next(first), rng(first) {}
+
+	int outgoing(int64_t socket, const InetAddress& to)
+	{
+		int& port = mappings[{socket, mapping == Stable ? InetAddress() : to}];
+		if (!port) {
+			do {
+				if (mapping == Random) {
+					port = 1024 + rng() % 64512;
+				}
+				else if (mapping == Cluster && allocated.size() < 96) {
+					port = next + rng() % 96;
+				}
+				else {
+					port = next++;
+				}
+			} while (!allocated.insert(port).second);
+		}
+		filter[{port, to}] = socket;
+		return port;
+	}
+};
+
+struct Station : NatTraversal::Transport {
+	struct Datagram {
+		int64_t socket;
+		InetAddress from;
+		std::vector<uint8_t> data;
+	};
+	std::deque<Datagram> inbox;
+	std::unique_ptr<Node> node;
+	const char* secret;
+	InetAddress ip;
+	Router router;
+	Station *root = nullptr, *other = nullptr;
+	int64_t deadline = 0, serial = -1;
+	unsigned int frames = 0, directFrames = 0, extra = 0, probes = 0, stun = 0, peak = 0;
+	bool blocked = false, dropHints = false, dropStun = false, noSockets = false, corrupt = false;
+	bool filter = false, noServers = false, forcePool = false;
+	std::vector<Datagram> controls;
+	bool direct = false, badBinding = false, loseAgreement = false, loseCommit = false;
+	unsigned gap = 0, loss = 0;
+	std::set<int64_t> sockets;
+	std::set<int> guesses;
+
+	Station(const char* key, const InetAddress& addr, Mapping mapping, int first) : secret(key), ip(addr), router(mapping, first)
+	{
+		ZT_Node_Callbacks cb{};
+		cb.stateGetFunction = [](ZT_Node*, void* u, void*, ZT_StateObjectType type, const uint64_t*, void* dest, unsigned len) {
+			if (type != ZT_STATE_OBJECT_IDENTITY_SECRET) return -1;
+			const char* str = static_cast<Station*>(u)->secret;
+			CHECK(strlen(str) < len);
+			memcpy(dest, str, strlen(str));
+			return (int)strlen(str);
+		};
+		cb.statePutFunction = [](ZT_Node*, void*, void*, ZT_StateObjectType, const uint64_t*, const void*, int) {};
+		cb.eventCallback = [](ZT_Node*, void*, void*, ZT_Event, const void*) {};
+		cb.virtualNetworkConfigFunction = [](ZT_Node*, void*, void*, uint64_t, void**, ZT_VirtualNetworkConfigOperation, const ZT_VirtualNetworkConfig*) { return 0; };
+		cb.virtualNetworkFrameFunction = [](ZT_Node*, void* u, void*, uint64_t, void**, uint64_t, uint64_t, unsigned, unsigned, const void* data, unsigned len) {
+			auto& e = *static_cast<Station*>(u);
+			CHECK(len == 12 && !memcmp(data, "offline test", 12));
+			++e.frames;
+			if (e.direct) ++e.directFrames;
+		};
+		cb.pathCheckFunction = [](ZT_Node*, void* u, void*, uint64_t, int64_t, const sockaddr_storage* destination) {
+			auto& e = *static_cast<Station*>(u);
+			return e.filter && InetAddress(destination).ipsEqual(e.other->ip) ? 0 : 1;
+		};
+		cb.wirePacketSendFunction = [](ZT_Node*, void* u, void*, int64_t socket, const sockaddr_storage* addr, const void* data, unsigned len, unsigned) {
+			return static_cast<Station*>(u)->wire(socket, InetAddress(addr), data, len) ? 0 : -1;
+		};
+		ZT_Node_Config config{};
+		node.reset(new Node(this, nullptr, &config, &cb, now));
+	}
+
+	void enqueue(int64_t socket, const InetAddress& from, const void* data, unsigned len)
+	{
+		const auto bytes = static_cast<const uint8_t*>(data);
+		inbox.push_back({socket, from, {bytes, bytes + len}});
+	}
+
+	bool wire(int64_t socket, const InetAddress& to, const void* data, unsigned len)
+	{
+		if (root == this) {
+			for (auto leaf : {other, other->other}) {
+				if (to.ipsEqual(leaf->ip)) {
+					const auto it = leaf->router.filter.find({to.port(), rootIP});
+					if (it != leaf->router.filter.end()) {
+						if (leaf->dropHints && len >= ZT_PROTO_MIN_PACKET_LENGTH && Packet(data, len).source() == node->identity().address()) return true;
+						leaf->enqueue(it->second, rootIP, data, len);
+					}
+				}
+			}
+			return true;
+		}
+		if (!root || (to != rootIP && !to.ipsEqual(other->ip))) return true;
+		if (!socket || socket == -1) socket = 1;
+		CHECK(socket == 1 || sockets.count(socket));
+		InetAddress from = ip;
+		from.setPort(router.outgoing(socket, to));
+		if (to == rootIP) {
+			root->enqueue(1, from, data, len);
+		}
+		else if (!blocked && !other->blocked && !(forcePool && socket == 1)) {
+			const auto it = other->router.filter.find({to.port(), from});
+			if (it != other->router.filter.end() && !(other->forcePool && it->second == 1)) {
+				other->enqueue(it->second, from, data, len);
+			}
+		}
+		return true;
+	}
+
+	bool stunServers(std::vector<InetAddress>& out) override
+	{
+		if (!noServers) out.assign(std::begin(servers), std::end(servers));
+		return true;
+	}
+	int64_t openSocket(int64_t base) override
+	{
+		CHECK(base == 1);
+		if (noSockets) return 0;
+		sockets.insert(--serial);
+		peak = std::max(peak, (unsigned)sockets.size());
+		CHECK(peak <= NatTraversal::PoolSize);
+		return serial;
+	}
+	void closeSocket(int64_t socket) override { CHECK(sockets.erase(socket) == 1); }
+
+	bool sendUdp(int64_t socket, const InetAddress& to, const void* data, unsigned len) override
+	{
+		CHECK(++extra <= NatTraversal::PacketLimit);
+		for (const auto& server : servers) {
+			if (to != server) continue;
+			CHECK(socket == 1 && len == 20);
+			++stun;
+			if (dropStun) return true;
+			Buffer<32> answer(data, len);
+			CHECK(answer.at<uint32_t>(0) == 0x00010000 && answer.at<uint32_t>(4) == 0x2112a442);
+			answer.setAt(0, (uint32_t)0x0101000c);
+			answer.append((uint32_t)0x00200008);
+			answer.append((uint16_t)1);
+			answer.append((uint16_t)(router.outgoing(socket, to) ^ 0x2112));
+			Buffer<4> address(ip.rawIpData(), 4);
+			answer.append((uint32_t)(address.at<uint32_t>(0) ^ 0x2112a442));
+			if (badBinding) answer[8] ^= 1;
+			if (stun == 3) router.next += gap;
+			enqueue(socket, to, answer.data(), answer.size());
+			return true;
+		}
+		Packet packet(data, len);
+		CHECK(packet.isEncrypted() && packet.destination() == other->node->identity().address());
+		if (to != rootIP) {
+			CHECK(to.ipsEqual(other->ip) && to.port() >= 1024);
+			++probes;
+			guesses.insert(to.port());
+			if (probes <= loss) {
+				router.outgoing(socket, to);
+				return true;
+			}
+		}
+		else if ((loseAgreement || loseCommit) && len == ZT_PACKET_IDX_PAYLOAD + 34) {
+			Packet clear(packet);
+			CHECK(clear.dearmor(peer()->key(), peer()->aesKeys(), other->node->identity()));
+			if (loseAgreement && clear[ZT_PACKET_IDX_PAYLOAD + 4] == 2) {
+				loseAgreement = false;
+				return true;
+			}
+			if (loseCommit && clear[ZT_PACKET_IDX_PAYLOAD + 4] == 6) {
+				loseCommit = false;
+				return true;
+			}
+		}
+		if (to == rootIP && controls.size() < 4) {
+			packet.incrementHops();
+			const auto bytes = static_cast<const uint8_t*>(packet.data());
+			controls.push_back({socket, rootIP, {bytes, bytes + packet.size()}});
+		}
+		if (corrupt) packet[ZT_PACKET_IDX_MAC] ^= 1;
+		return wire(socket, to, packet.data(), packet.size());
+	}
+
+	void drain()
+	{
+		while (!inbox.empty()) {
+			auto d = std::move(inbox.front());
+			inbox.pop_front();
+			if (node->nat.stunReply(d.socket, d.from, d.data.data(), d.data.size(), now)) continue;
+			direct = d.from != rootIP;
+			CHECK(node->processWirePacket(nullptr, now, d.socket, &d.from, d.data.data(), d.data.size(), &deadline) == ZT_RESULT_OK);
+		}
+	}
+
+	void tick()
+	{
+		CHECK(node->processBackgroundTasks(nullptr, now, &deadline) == ZT_RESULT_OK);
+		if (node->nat.active()) CHECK(deadline == now + ZT_CORE_TIMER_TASK_GRANULARITY);
+	}
+
+	void frame(uint64_t nwid)
+	{
+		const MAC src(node->identity().address(), nwid), dest(other->node->identity().address(), nwid);
+		CHECK(node->processVirtualNetworkFrame(nullptr, now, nwid, src.toInt(), dest.toInt(), 0x88b5, 0, "offline test", 12, &deadline) == ZT_RESULT_OK);
+	}
+
+	SharedPtr<Peer> peer() const { return node->RR->topology->getPeerNoCache(other->node->identity().address()); }
+};
+
+enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly };
+
+void simulate(const std::array<std::string, 3>& keys, Mapping left, Mapping right, Case test, bool expectDirect)
+{
+	Controller controller;
+	controller.isPublic = test == Public;
+	Station moon(keys[0].c_str(), rootIP, Stable, 9993);
+	Station a(keys[1].c_str(), "12.1.1.1/0", left, 31000);
+	Station b(keys[2].c_str(), test == SharedIP ? "12.1.1.1/0" : "13.1.1.1/0", right, 41000);
+	moon.root = a.root = b.root = &moon;
+	moon.other = b.other = &a;
+	a.other = &b;
+	moon.node->setNetconfMaster(&controller);
+	const uint64_t nwid = (moon.node->address() << 24) | 1;
+	const auto signing = ECC::generate();
+	World::Root root;
+	root.identity = Identity(moon.node->RR->publicIdentityStr);
+	root.stableEndpoints.push_back(rootIP);
+	const auto world = World::make(World::TYPE_MOON, 42, now, signing.pub, {root}, signing);
+	for (auto e : {&moon, &a, &b}) CHECK(e->node->RR->topology->addWorld(nullptr, world, true));
+	CHECK(moon.node->RR->topology->amUpstream());
+	auto flush = [&] {
+		for (unsigned i = 0; !a.inbox.empty() || !b.inbox.empty() || !moon.inbox.empty(); ++i) {
+			CHECK(i < 100);
+			moon.drain();
+			a.drain();
+			b.drain();
+		}
+	};
+	for (auto e : {&a, &b}) {
+		if (test == SharedIP) now += ZT_IDENTITY_VALIDATION_SOURCE_RATE_LIMIT;
+		e->node->nat.configure((e == &a && test == Stock) || test == Off ? nullptr : e, test != NoPool);
+		e->node->RR->topology->getPeerNoCache(root.identity.address())->sendHELLO(nullptr, 1, rootIP, now);
+		flush();
+		CHECK(e->node->join(nwid, nullptr, nullptr) == ZT_RESULT_OK);
+		e->tick();
+		flush();
+		CHECK(e->node->online() && e->node->network(nwid)->status() == ZT_NETWORK_STATUS_OK);
+		if (test == Cold) continue;
+		const auto id = Identity(e->other->node->RR->publicIdentityStr);
+		e->node->RR->topology->addPeer(nullptr, SharedPtr<Peer>(new Peer(e->node->RR, e->node->identity(), id)));
+	}
+	a.blocked = test == Blocked || test == Revoked || test == Rebind || test == NoStun || test == BadBinding || test == Exhausted || test == Retry;
+	if (test == Gaps) {
+		a.gap = 7;
+		b.gap = 10;
+	}
+	if (test == Loss) a.loss = b.loss = 32;
+	if (test == LostAgree) a.loseAgreement = true;
+	if (test == BadBinding) a.badBinding = b.badBinding = true;
+	if (test == Exhausted) b.noSockets = true;
+	a.dropHints = b.dropHints = test == MissingHint;
+	a.dropStun = b.dropStun = test == NoStun;
+	a.corrupt = test == BadControl;
+	a.noServers = b.noServers = test == NoServers;
+	if (test == NoServers || test == Disable || test == Replay) a.blocked = true;
+	if (test == LowBandwidth) a.node->setLowBandwidthMode(true);
+	if (test == PoolOnly) a.loseCommit = b.forcePool = true;
+	now += 2000;
+	a.frame(nwid);
+	if (test != OneWay && test != Cold) b.frame(nwid);
+	flush();
+	CHECK(b.frames == 1 && a.frames == (test == OneWay || test == Cold ? 0u : 1u));
+	CHECK(b.node->_stats.inVerbCounts[Packet::VERB_RENDEZVOUS] == (test == MissingHint ? 0u : 1u));
+	if (test == Stale) now += 30000;
+	if (test == Filter) a.filter = true;
+	for (int elapsed = 0; elapsed < 13000; elapsed += 60, now += 60) {
+		if (elapsed == 2400 && test == Disable) {
+			CHECK(!b.sockets.empty());
+			b.node->nat.configure(nullptr, false);
+		}
+		if (elapsed == 2400 && test == Revoked) b.node->network(nwid)->setAccessDenied(nullptr);
+		if (elapsed == 2400 && test == Rebind) b.node->nat.reset();
+		a.tick();
+		b.tick();
+		flush();
+		if (elapsed < 1000) CHECK(!a.extra && !b.extra);
+		if (test == PoolOnly) {
+			const auto receiveA = a.frames, receiveB = b.frames;
+			a.frame(nwid);
+			b.frame(nwid);
+			flush();
+			CHECK(a.frames == receiveA + 1 && b.frames == receiveB + 1);
+		}
+	}
+	const bool direct = a.peer()->hasLivePath(now) && b.peer()->hasLivePath(now);
+	printf("NAT %d/%d case %d direct %d, packets %u/%u, STUN %u/%u, sockets %u/%u\n", left, right, test, direct, a.extra, b.extra, a.stun, b.stun, a.peak, b.peak);
+	if (direct != expectDirect) fprintf(stderr, "live %d/%d retained %zu/%zu\n", a.peer()->hasLivePath(now), b.peer()->hasLivePath(now), a.sockets.size(), b.sockets.size());
+	CHECK(direct == expectDirect);
+	CHECK(!a.node->nat.active() && !b.node->nat.active());
+	if (test == Replay) {
+		const auto packets = a.extra + b.extra;
+		CHECK(!a.controls.empty());
+		for (const auto& packet : a.controls) b.inbox.push_back(packet);
+		flush();
+		a.tick();
+		b.tick();
+		CHECK(a.extra + b.extra == packets && !b.node->nat.active());
+	}
+	if (test == PoolOnly) CHECK(!a.loseCommit && b.peak == 128 && b.sockets.size() == 1 && b.peer()->getAppropriatePath(now, false)->localSocket() < -1);
+	if (test == Stock || test == LowBandwidth || test == MissingHint || test == BadControl || test == SharedIP) CHECK(!a.stun && !b.stun);
+	if (test == Off || test == MissingHint || test == SharedIP || test == Public || test == Stale) CHECK(!a.extra && !b.extra);
+	if (test == Filter) CHECK(!a.probes);
+	if (test == NoServers) CHECK(!a.stun && !b.stun);
+	if (test == NoStun || test == BadBinding || test == NoServers) CHECK(a.guesses.size() <= 1 && b.guesses.size() <= 1);
+	if (test == NoPool || test == Exhausted) CHECK(!a.peak && !b.peak);
+	if (test == Blocked && right == Random) {
+		CHECK(a.guesses.size() == NatTraversal::Guesses);
+		if (left == Stable) CHECK(b.peak == NatTraversal::PoolSize);
+		else CHECK(b.guesses.size() == NatTraversal::Guesses);
+	}
+	if (test == Revoked || test == Rebind) CHECK(b.sockets.empty());
+	if (test == LostAgree) CHECK(!a.loseAgreement);
+	if (test == Retry) {
+		a.extra = b.extra = 0;
+		unsigned attempts = 1;
+		int64_t ended = now - 2000;
+		const int delays[] = {0, 60, 120, 240, 480, 900, 900};
+		bool running = false;
+		for (int t = 0; attempts < 7 && t < 3000000; t += 60, now += 60) {
+			if (t % 6000 == 0) {
+				a.frame(nwid);
+				b.frame(nwid);
+				flush();
+			}
+			a.tick();
+			b.tick();
+			flush();
+			if (running && !a.node->nat.active()) {
+				running = false;
+				ended = now;
+				a.extra = b.extra = 0;
+			}
+			if (!running && a.node->nat.active()) {
+				CHECK(now - ended >= delays[attempts] * 1000 - 200);
+				CHECK(now - ended < delays[attempts] * 1000 + 31000);
+				++attempts;
+				running = true;
+			}
+		}
+		CHECK(attempts == 7);
+		a.node->nat.reset();
+		b.node->nat.reset();
+	}
+	if (direct) {
+		CHECK(a.sockets.size() <= 1 && b.sockets.size() <= 1);
+		a.frame(nwid);
+		b.frame(nwid);
+		flush();
+		CHECK(a.directFrames && b.directFrames);
+		if (left == Stable && right == Stable) {
+			CHECK(!a.extra && !b.extra);
+			return;
+		}
+		now += 15000;
+		a.peer()->doPingAndKeepalive(nullptr, now);
+		b.peer()->doPingAndKeepalive(nullptr, now);
+		flush();
+		CHECK(a.peer()->hasLivePath(now) && b.peer()->hasLivePath(now));
+		a.blocked = true;
+		now += 20000;
+		a.tick();
+		b.tick();
+		flush();
+		CHECK(!a.peer()->hasLivePath(now) && !b.peer()->hasLivePath(now));
+	}
+	CHECK(a.sockets.empty() && b.sockets.empty());
+	if (test != Revoked) {
+		const unsigned frames = b.frames;
+		a.frame(nwid);
+		flush();
+		CHECK(b.frames == frames + 1);
+	}
+}
+void birthdayModel()
+{
+	std::mt19937 rng(20261217);
+	std::uniform_int_distribution<unsigned> port(1024, 65535);
+	std::vector<int> mappings(65536), guesses(65536);
+	int hits = 0;
+	for (int trial = 1; trial <= 10000; ++trial) {
+		for (unsigned i = 0; i < NatTraversal::PoolSize;) {
+			const auto p = port(rng);
+			if (mappings[p] != trial) {
+				mappings[p] = trial;
+				++i;
+			}
+		}
+		for (unsigned i = 0; i < NatTraversal::Guesses;) {
+			const auto p = port(rng);
+			if (guesses[p] == trial) continue;
+			guesses[p] = trial;
+			++i;
+			if (mappings[p] == trial) {
+				++hits;
+				break;
+			}
+		}
+	}
+	printf("Birthday model: %d matches / 10000 trials\n", hits);
+	CHECK(hits >= 5000);
+}
+} // namespace
+
+int main()
+{
+	setbuf(stdout, nullptr);
+	birthdayModel();
+	std::array<std::string, 3> keys;
+	for (auto& key : keys) {
+		Identity id;
+		id.generate();
+		char str[ZT_IDENTITY_STRING_BUFFER_LENGTH];
+		key = id.toString(true, str);
+	}
+	simulate(keys, Sequence, Sequence, Normal, true);
+	simulate(keys, Sequence, Sequence, OneWay, true);
+	simulate(keys, Sequence, Sequence, NoPool, true);
+	simulate(keys, Stable, Stable, Normal, true);
+	simulate(keys, Stable, Sequence, Normal, true);
+	simulate(keys, Stable, Sequence, NoPool, true);
+	simulate(keys, Stable, Cluster, Normal, true);
+	simulate(keys, Cluster, Stable, Normal, true);
+	for (auto scenario : {Blocked, MissingHint, NoStun, BadControl, Stock, Revoked, Rebind, SharedIP}) {
+		simulate(keys, Sequence, Sequence, scenario, false);
+	}
+	simulate(keys, Random, Random, Blocked, false);
+	simulate(keys, Stable, Random, Exhausted, false);
+	simulate(keys, Sequence, Sequence, Gaps, true);
+	simulate(keys, Sequence, Sequence, Loss, true);
+	simulate(keys, Sequence, Sequence, LostAgree, true);
+	simulate(keys, Sequence, Sequence, BadBinding, false);
+	simulate(keys, Sequence, Sequence, Retry, false);
+	for (auto scenario : {Public, Stale, Filter, NoServers}) simulate(keys, Sequence, Sequence, scenario, false);
+	simulate(keys, Sequence, Sequence, Cold, true);
+	for (auto scenario : {Off, LowBandwidth, Replay}) simulate(keys, Sequence, Sequence, scenario, false);
+	simulate(keys, Stable, Cluster, Disable, false);
+	simulate(keys, Stable, Cluster, PoolOnly, true);
+	simulate(keys, Stable, Random, Blocked, false);
+	simulate(keys, Sequence, Random, Blocked, false);
+}

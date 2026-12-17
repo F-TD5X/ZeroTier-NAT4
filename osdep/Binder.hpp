@@ -124,7 +124,7 @@ class Binder {
 	 * @tparam PHY_HANDLER_TYPE Type for Phy<> template
 	 * @tparam INTERFACE_CHECKER Type for class containing shouldBindInterface() method
 	 */
-	template <typename PHY_HANDLER_TYPE, typename INTERFACE_CHECKER> void refresh(Phy<PHY_HANDLER_TYPE>& phy, unsigned int* ports, unsigned int portCount, const std::vector<InetAddress> explicitBind, INTERFACE_CHECKER& ifChecker)
+	template <typename PHY_HANDLER_TYPE, typename INTERFACE_CHECKER> bool refresh(Phy<PHY_HANDLER_TYPE>& phy, unsigned int* ports, unsigned int portCount, const std::vector<InetAddress> explicitBind, INTERFACE_CHECKER& ifChecker)
 	{
 		std::map<InetAddress, std::string> localIfAddrs;
 		PhySocket* udps;
@@ -424,6 +424,7 @@ class Binder {
 		}
 
 		const unsigned int oldBindingCount = _bindingCount;
+		bool changed = false;
 		_bindingCount = 0;
 
 		// Save bindings that are still valid, close those that are not
@@ -434,6 +435,7 @@ class Binder {
 				++_bindingCount;
 			}
 			else {
+				changed = true;
 				PhySocket* const udps = _bindings[b].udpSock;
 				_bindings[b].udpSock = (PhySocket*)0;
 				phy.close(udps, false);
@@ -451,6 +453,7 @@ class Binder {
 			if (bi == _bindingCount) {
 				udps = phy.udpBind(reinterpret_cast<const struct sockaddr*>(&(ii->first)), (void*)0, ZT_UDP_DESIRED_BUF_SIZE);
 				if (udps) {
+					changed = true;
 #ifdef __LINUX__
 					// Bind Linux sockets to their device so routes that we manage do not override physical routes (wish all platforms had this!)
 					if (ii->second.length() > 0) {
@@ -475,6 +478,27 @@ class Binder {
 				}
 			}
 		}
+		return changed;
+	}
+
+	template <typename Handler> PhySocket* bindTemporary(Phy<Handler>& phy, PhySocket* base, void* id)
+	{
+		Mutex::Lock lock(_lock);
+		for (unsigned int b = 0; b < _bindingCount; ++b) {
+			if (_bindings[b].udpSock == base && _bindings[b].address.isV4()) {
+				InetAddress local = _bindings[b].address.ipOnly();
+				PhySocket* socket = phy.udpBind(reinterpret_cast<const sockaddr*>(&local), id);
+#ifdef __LINUX__
+				const char* name = _bindings[b].ifname;
+				if (socket && *name && setsockopt(phy.getDescriptor(socket), SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name)) != 0) {
+					phy.close(socket, false);
+					return nullptr;
+				}
+#endif
+				return socket;
+			}
+		}
+		return nullptr;
 	}
 
 	/**

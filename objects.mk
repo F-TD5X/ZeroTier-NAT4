@@ -12,6 +12,7 @@ CORE_OBJS=\
 	node/Membership.o \
 	node/Metrics.o \
 	node/Multicaster.o \
+	node/NatTraversal.o \
 	node/Network.o \
 	node/NetworkConfig.o \
 	node/Node.o \

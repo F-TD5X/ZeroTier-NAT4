@@ -1087,6 +1087,11 @@ bool Switch::_trySend(void* tPtr, Packet& packet, bool encrypt, const uint64_t n
 						return false;
 					}
 				}
+				else if (nwid && (packet.verb() == Packet::VERB_FRAME || packet.verb() == Packet::VERB_EXT_FRAME)) {
+					Mutex::Lock lock(peer->_paths_m);
+					peer->_relayedNetwork = nwid;
+					peer->_relayedAt = now;
+				}
 			}
 			if (viaPath) {
 				uint16_t userSpecifiedMtu = viaPath->mtu();

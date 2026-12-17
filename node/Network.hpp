@@ -278,6 +278,7 @@ class Network {
 	 * @param peer Peer to check
 	 */
 	bool gate(void* tPtr, const SharedPtr<Peer>& peer);
+	bool authorizedMember(const Identity& peer, CertificateOfMembership* local = nullptr) const;
 
 	/**
 	 * Check whether a given peer has recently had an association with this network

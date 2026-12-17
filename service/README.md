@@ -74,6 +74,31 @@ An example `local.conf`:
 }
 ```
 
+### Symmetric IPv4 NAT
+
+The Windows, Linux and macOS services can try additional UDP ports for authorized peers on a private network. Both peers must support this feature. You can keep your current controller and roots.
+
+The service waits for at least one second of relayed traffic and a recent IPv4 address from a root or moon. Traffic in one direction is sufficient. The peers keep the relay available until they verify a direct path.
+
+The peers use public port reports to predict the next port or try nearby ports. If one peer has a stable port, the other can open multiple UDP sockets. The stable peer tries up to 384 ports to find a match. Two routers that assign random ports can still require a relay. When both peers lack enough reports or share a public IP address, they use only observed endpoints.
+
+The service uses these defaults when you omit the settings from `local.conf`.
+
+```json
+{
+  "settings": {
+    "enhancedNatTraversal": true,
+    "stunServers": ["stun.cloudflare.com:3478", "stun.l.google.com:19302", "stun1.l.google.com:19302"]
+  }
+}
+```
+
+Both peers must agree before the service contacts STUN servers. Each server sees your public IP address and UDP port. Use up to four `host:port` entries or set `stunServers` to `[]` to use only ZeroTier address reports.
+
+Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total. Retry delays increase from one minute to 15 minutes while relay traffic continues.
+
+Set `enhancedNatTraversal` to `false` to disable all extra attempts. Set `allowSecondaryPort` to `false` to use only existing sockets. Forced TCP relay, low-bandwidth mode and multipath bonding disable the feature. Check the connection with `zerotier-cli peers`.
+
 ### Network Virtualization Service API
 
 The JSON API supports GET, POST/PUT, and DELETE. PUT is treated as a synonym for POST. Other methods including HEAD are not supported.

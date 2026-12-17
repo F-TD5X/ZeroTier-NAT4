@@ -1493,6 +1493,19 @@ bool Network::gate(void* tPtr, const SharedPtr<Peer>& peer)
 	return false;
 }
 
+bool Network::authorizedMember(const Identity& peer, CertificateOfMembership* local) const
+{
+	Mutex::Lock lock(_lock);
+	const Membership* member = _memberships.get(peer.address());
+	if (_destroyed || _status() != ZT_NETWORK_STATUS_OK || !_config.isPrivate() || !member || !member->isAllowedOnNetwork(_config, peer)) {
+		return false;
+	}
+	if (local) {
+		*local = _config.com;
+	}
+	return true;
+}
+
 bool Network::recentlyAssociatedWith(const Address& addr)
 {
 	Mutex::Lock _l(_lock);

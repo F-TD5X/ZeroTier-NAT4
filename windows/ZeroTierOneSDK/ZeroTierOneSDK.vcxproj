@@ -220,6 +220,7 @@
     <ClCompile Include="..\..\node\InetAddress.cpp" />
     <ClCompile Include="..\..\node\Membership.cpp" />
     <ClCompile Include="..\..\node\Multicaster.cpp" />
+    <ClCompile Include="..\..\node\NatTraversal.cpp" />
     <ClCompile Include="..\..\node\Network.cpp" />
     <ClCompile Include="..\..\node\NetworkConfig.cpp" />
     <ClCompile Include="..\..\node\Node.cpp" />

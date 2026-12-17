@@ -228,6 +228,13 @@ class Peer {
 	 * @param now Current time
 	 */
 	void tryMemorizedPath(void* tPtr, int64_t now);
+	bool recentlyRelayed(uint64_t network, int64_t now) const
+	{
+		Mutex::Lock lock(_paths_m);
+		return network == _relayedNetwork && now >= _relayedAt && now - _relayedAt < ZT_MIN_UNITE_INTERVAL;
+	}
+	bool hasLivePath(int64_t now, int64_t socket = 0, const InetAddress& endpoint = InetAddress()) const;
+	void removePath(int64_t socket, const InetAddress& endpoint);
 
 	/**
 	 * A check to be performed periodically which determines whether multipath communication is
@@ -703,6 +710,8 @@ class Peer {
 
 	_PeerPath _paths[ZT_MAX_PEER_NETWORK_PATHS];
 	Mutex _paths_m;
+	uint64_t _relayedNetwork = 0;
+	int64_t _relayedAt = 0;
 	Mutex _bond_m;
 
 	bool _isLeaf;

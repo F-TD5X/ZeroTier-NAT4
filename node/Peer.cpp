@@ -461,7 +461,7 @@ void Peer::sendHELLO(void* tPtr, const int64_t localSocket, const InetAddress& a
 	if (atAddress) {
 		outp.armor(_key, false, RR->node->encryptedHelloEnabled(), nullptr, _id);
 		RR->node->expectReplyTo(outp.packetId());
-		RR->node->putPacket(tPtr, RR->node->lowBandwidthModeEnabled() ? localSocket : -1, atAddress, outp.data(), outp.size());
+		RR->node->putPacket(tPtr, (RR->node->lowBandwidthModeEnabled() || RR->node->nat.pinned(localSocket, atAddress)) ? localSocket : -1, atAddress, outp.data(), outp.size());
 	}
 	else {
 		RR->node->expectReplyTo(outp.packetId());
@@ -481,6 +481,27 @@ void Peer::attemptToContactAt(void* tPtr, const int64_t localSocket, const InetA
 	else {
 		sendHELLO(tPtr, localSocket, atAddress, now);
 	}
+}
+
+bool Peer::hasLivePath(int64_t now, int64_t socket, const InetAddress& endpoint) const
+{
+	Mutex::Lock lock(_paths_m);
+	for (const auto& path : _paths) {
+		if (path.p && now - path.lr < ZT_PATH_HEARTBEAT_PERIOD + 5000 && path.p->alive(now) &&
+			(!socket || (path.p->localSocket() == socket && path.p->address() == endpoint))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void Peer::removePath(int64_t socket, const InetAddress& endpoint)
+{
+	Mutex::Lock lock(_paths_m);
+	auto last = std::remove_if(std::begin(_paths), std::end(_paths), [&](const _PeerPath& path) {
+		return path.p && path.p->localSocket() == socket && path.p->address() == endpoint;
+	});
+	std::fill(last, std::end(_paths), _PeerPath());
 }
 
 void Peer::tryMemorizedPath(void* tPtr, int64_t now)

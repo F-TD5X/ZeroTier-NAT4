@@ -77,6 +77,14 @@ bool IncomingPacket::tryDecode(const RuntimeEnvironment* RR, void* tPtr, int32_t
 
 			_authenticated = true;
 			const Packet::Verb v = verb();
+			if (RR->node->nat.enabled()) {
+				if ((v == VERB_ECHO || v == VERB_OK) && RR->node->nat.handleEcho(tPtr, *this, peer, _path)) {
+					return true;
+				}
+				if (_path->localSocket() < -1 && !RR->node->nat.allowTemporary(tPtr, *this, *peer, *_path)) {
+					return true;
+				}
+			}
 
 			bool r = true;
 			switch (v) {
@@ -599,7 +607,11 @@ bool IncomingPacket::_doOK(const RuntimeEnvironment* RR, void* tPtr, const Share
 			peer->setRemoteVersion(vProto, vMajor, vMinor, vRevision);
 
 			if ((externalSurfaceAddress) && (hops() == 0)) {
-				RR->sa->iam(tPtr, peer->address(), _path->localSocket(), _path->address(), externalSurfaceAddress, RR->topology->isUpstream(peer->identity()), RR->node->now());
+				const bool upstream = RR->topology->isUpstream(peer->identity());
+				if (upstream && isEncrypted() && RR->node->nat.enabled()) {
+					RR->node->nat.observeRoot(*_path, externalSurfaceAddress, at<int64_t>(ZT_PROTO_VERB_HELLO__OK__IDX_TIMESTAMP));
+				}
+				RR->sa->iam(tPtr, peer->address(), _path->localSocket(), _path->address(), externalSurfaceAddress, upstream, RR->node->now());
 			}
 		} break;
 
@@ -712,12 +724,17 @@ bool IncomingPacket::_doRENDEZVOUS(const RuntimeEnvironment* RR, void* tPtr, con
 	if (RR->topology->isUpstream(peer->identity())) {
 		const Address with(field(ZT_PROTO_VERB_RENDEZVOUS_IDX_ZTADDRESS, ZT_ADDRESS_LENGTH), ZT_ADDRESS_LENGTH);
 		const SharedPtr<Peer> rendezvousWith(RR->topology->getPeer(tPtr, with));
-		if (rendezvousWith) {
-			const unsigned int port = at<uint16_t>(ZT_PROTO_VERB_RENDEZVOUS_IDX_PORT);
-			const unsigned int addrlen = (*this)[ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRLEN];
-			if ((port > 0) && ((addrlen == 4) || (addrlen == 16))) {
-				InetAddress atAddr(field(ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRESS, addrlen), addrlen, port);
-				if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, _path->localSocket(), atAddr)) {
+		const unsigned int port = at<uint16_t>(ZT_PROTO_VERB_RENDEZVOUS_IDX_PORT);
+		const unsigned int addrlen = (*this)[ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRLEN];
+		const bool remember = !hops() && isEncrypted() && RR->node->nat.enabled() && addrlen == 4;
+		if ((rendezvousWith || remember) && port && (addrlen == 4 || addrlen == 16)) {
+			InetAddress atAddr(field(ZT_PROTO_VERB_RENDEZVOUS_IDX_ADDRESS, addrlen), addrlen, port);
+			if (RR->node->shouldUsePathForZeroTierTraffic(tPtr, with, _path->localSocket(), atAddr)) {
+				// The introduction can arrive before the WHOIS response for a new peer.
+				if (remember) {
+					RR->node->nat.introduce(with, peer->address(), _path, atAddr);
+				}
+				if (rendezvousWith) {
 					const uint64_t junk = RR->node->prng();
 					RR->node->putPacket(tPtr, _path->localSocket(), atAddr, &junk, 4, 2);	// send low-TTL junk packet to 'open' local NAT(s) and stateful firewalls
 					rendezvousWith->attemptToContactAt(tPtr, _path->localSocket(), atAddr, RR->node->now(), false);
@@ -843,6 +860,9 @@ bool IncomingPacket::_doFRAME(const RuntimeEnvironment* RR, void* tPtr, const Sh
 				const unsigned int frameLen = size() - ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
 				const uint8_t* const frameData = reinterpret_cast<const uint8_t*>(data()) + ZT_PROTO_VERB_FRAME_IDX_PAYLOAD;
 				if (network->filterIncomingPacket(tPtr, peer, RR->identity.address(), sourceMac, network->mac(), frameData, frameLen, etherType, 0) > 0) {
+					if (hops() && isEncrypted() && RR->node->nat.enabled()) {
+						RR->node->nat.relayed(peer->address(), nwid);
+					}
 					RR->pm->putFrame(tPtr, nwid, network->userPtr(), sourceMac, network->mac(), etherType, 0, (const void*)frameData, frameLen, _flowId);
 				}
 			}
@@ -986,6 +1006,9 @@ bool IncomingPacket::_doEXT_FRAME(const RuntimeEnvironment* RR, void* tPtr, cons
 					}
 					// fall through -- 2 means accept regardless of bridging checks or other restrictions
 				case 2:
+					if (hops() && isEncrypted() && RR->node->nat.enabled()) {
+						RR->node->nat.relayed(peer->address(), nwid);
+					}
 					RR->pm->putFrame(tPtr, nwid, network->userPtr(), from, to, etherType, 0, (const void*)frameData, frameLen, _flowId);
 					break;
 			}

@@ -207,7 +207,13 @@ Node::~Node()
 ZT_ResultCode Node::processWirePacket(void* tptr, int64_t now, int64_t localSocket, const struct sockaddr_storage* remoteAddress, const void* packetData, unsigned int packetLength, volatile int64_t* nextBackgroundTaskDeadline)
 {
 	_now = now;
-	RR->sw->onRemotePacket(tptr, localSocket, *(reinterpret_cast<const InetAddress*>(remoteAddress)), packetData, packetLength);
+	const auto& from = *reinterpret_cast<const InetAddress*>(remoteAddress);
+	if (!nat.enabled() || nat.allowDatagram(localSocket, from, packetData, packetLength)) {
+		RR->sw->onRemotePacket(tptr, localSocket, from, packetData, packetLength);
+	}
+	if (nat.active() && nextBackgroundTaskDeadline && *nextBackgroundTaskDeadline > now + ZT_CORE_TIMER_TASK_GRANULARITY) {
+		*nextBackgroundTaskDeadline = now + ZT_CORE_TIMER_TASK_GRANULARITY;
+	}
 	return ZT_RESULT_OK;
 }
 
@@ -449,6 +455,9 @@ ZT_ResultCode Node::processBackgroundTasks(void* tptr, int64_t now, volatile int
 	}
 
 	try {
+		if (nat.enabled() && nat.tick(tptr, now)) {
+			bondCheckInterval = ZT_CORE_TIMER_TASK_GRANULARITY;
+		}
 		*nextBackgroundTaskDeadline = now + (int64_t)std::max(std::min(bondCheckInterval, std::min(timeUntilNextPingCheck, RR->sw->doTimerTasks(tptr, now))), (unsigned long)ZT_CORE_TIMER_TASK_GRANULARITY);
 	}
 	catch (...) {

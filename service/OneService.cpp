@@ -99,6 +99,7 @@ namespace sdkresource = opentelemetry::v1::sdk::resource;
 #define stat _stat
 #else
 #include <ifaddrs.h>
+#include <netdb.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -127,6 +128,7 @@ extern "C" {
 }
 #endif
 
+#include <future>
 #include <inja/inja.hpp>
 #include <nlohmann/json.hpp>
 
@@ -906,7 +908,11 @@ struct PacketRecord {
 	uint8_t data[ZT_MAX_MTU];
 };
 
-class OneServiceImpl : public OneService {
+static const std::vector<std::string> defaultStunServers{
+	"stun.cloudflare.com:3478", "stun.l.google.com:19302", "stun1.l.google.com:19302"
+};
+
+class OneServiceImpl : public OneService, public NatTraversal::Transport {
   public:
 	// begin member variables --------------------------------------------------
 
@@ -974,6 +980,11 @@ class OneServiceImpl : public OneService {
 	 */
 	unsigned int _ports[3];
 	Binder _binder;
+	Mutex _natSocketsLock;
+	std::map<int64_t, PhySocket*> _natSockets;
+	int64_t _nextNatSocket = -1;
+	std::vector<std::string> _stunServers;
+	std::future<std::vector<InetAddress>> _stunLookup;
 
 	// Time we last received a packet from a global address
 	uint64_t _lastDirectReceiveFromGlobal;
@@ -1505,7 +1516,9 @@ class OneServiceImpl : public OneService {
 					}
 					if (! _forceTcpRelay) {
 						// Only bother binding UDP ports if we aren't forcing TCP-relay mode
-						_binder.refresh(_phy, p, pc, explicitBind, *this);
+						if (_binder.refresh(_phy, p, pc, explicitBind, *this) || restarted) {
+							_node->nat.reset();
+						}
 					}
 
 					lastBindRefresh = now;
@@ -1667,6 +1680,9 @@ class OneServiceImpl : public OneService {
 			_nets.clear();
 		}
 
+		if (_node) {
+			_node->nat.configure(nullptr, false);
+		}
 		delete _node;
 		_node = (Node*)0;
 
@@ -2763,6 +2779,12 @@ class OneServiceImpl : public OneService {
 				boundAddrArray.push_back(ipBuf);
 			}
 			settings["listeningOn"] = boundAddrArray;
+#if defined(__LINUX__) || defined(__APPLE__) || defined(__WINDOWS__)
+			settings["enhancedNatTraversal"] = OSUtils::jsonBool(settings["enhancedNatTraversal"], true);
+			if (!settings.contains("stunServers")) {
+				settings["stunServers"] = defaultStunServers;
+			}
+#endif
 			// Enumerate all external address/port pairs that are reported for this node
 			std::vector<InetAddress> surfaceAddrs = _node->SurfaceAddresses();
 			auto surfaceAddrArray = json::array();
@@ -3244,6 +3266,27 @@ class OneServiceImpl : public OneService {
 		_portMappingEnabled = OSUtils::jsonBool(settings["portMappingEnabled"], true);
 		_node->setEncryptedHelloEnabled(OSUtils::jsonBool(settings["encryptedHelloEnabled"], false));
 		_node->setLowBandwidthMode(OSUtils::jsonBool(settings["lowBandwidthMode"], false));
+#if defined(__LINUX__) || defined(__APPLE__) || defined(__WINDOWS__)
+		std::vector<std::string> servers;
+		if (!settings.contains("stunServers")) {
+			servers = defaultStunServers;
+		}
+		else if (settings["stunServers"].is_array()) {
+			for (const auto& server : settings["stunServers"]) {
+				if (server.is_string() && servers.size() < 4) {
+					servers.push_back(server.get<std::string>());
+				}
+			}
+		}
+		if (servers != _stunServers) {
+			_stunServers = servers;
+			_stunLookup = {};
+			_node->nat.reset();
+		}
+		const bool enabled = OSUtils::jsonBool(settings["enhancedNatTraversal"], true) &&
+			!_forceTcpRelay && !_bondInUse && !_node->lowBandwidthModeEnabled();
+		_node->nat.configure(enabled ? this : nullptr, _allowSecondaryPort);
+#endif
 #if defined(__LINUX__) || defined(__FreeBSD__)
 		_multicoreEnabled = OSUtils::jsonBool(settings["multicoreEnabled"], false);
 		_concurrency = OSUtils::jsonInt(settings["concurrency"], 1);
@@ -3586,6 +3629,92 @@ class OneServiceImpl : public OneService {
 	// Handlers for Node and Phy<> callbacks
 	// =========================================================================
 
+	virtual bool stunServers(std::vector<InetAddress>& servers)
+	{
+		if (_stunServers.empty()) {
+			return true;
+		}
+		if (!_stunLookup.valid()) {
+			// The lookup can outlive the attempt. Never capture service state by reference.
+			std::packaged_task<std::vector<InetAddress>()> lookup([names = _stunServers] {
+				std::vector<InetAddress> addresses;
+				for (const auto& name : names) {
+					const auto colon = name.find(':');
+					if (!colon || colon == std::string::npos || name.find_first_not_of("0123456789", colon + 1) != std::string::npos) {
+						continue;
+					}
+					const auto port = std::strtoul(name.c_str() + colon + 1, nullptr, 10);
+					if (!port || port > 65535) {
+						continue;
+					}
+					addrinfo hints{};
+					hints.ai_family = AF_INET;
+					hints.ai_socktype = SOCK_DGRAM;
+					addrinfo* result = nullptr;
+					if (!getaddrinfo(name.substr(0, colon).c_str(), nullptr, &hints, &result)) {
+						for (auto link = result; link; link = link->ai_next) {
+							InetAddress addr(link->ai_addr);
+							addr.setPort(port);
+							if (addr.ipScope() == InetAddress::IP_SCOPE_GLOBAL) {
+								addresses.push_back(addr);
+								break;
+							}
+						}
+						freeaddrinfo(result);
+					}
+				}
+				return addresses;
+			});
+			_stunLookup = lookup.get_future();
+			std::thread(std::move(lookup)).detach();
+		}
+		if (_stunLookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+			return false;
+		}
+		servers = _stunLookup.get();
+		return true;
+	}
+
+	virtual int64_t openSocket(int64_t base)
+	{
+		if (!_allowSecondaryPort || _phy.count() + 8 >= _phy.maxCount()) {
+			return 0;
+		}
+		Mutex::Lock lock(_natSocketsLock);
+		auto entry = _natSockets.emplace(--_nextNatSocket, nullptr).first;
+		entry->second = _binder.bindTemporary(_phy, reinterpret_cast<PhySocket*>(base), const_cast<int64_t*>(&entry->first));
+		if (!entry->second) {
+			_natSockets.erase(entry);
+			return 0;
+		}
+		return entry->first;
+	}
+
+	virtual void closeSocket(int64_t id)
+	{
+		Mutex::Lock lock(_natSocketsLock);
+		auto entry = _natSockets.find(id);
+		if (entry != _natSockets.end()) {
+			_phy.close(entry->second, false);
+			_natSockets.erase(entry);
+		}
+	}
+
+	virtual bool sendUdp(int64_t id, const InetAddress& to, const void* data, unsigned int size)
+	{
+		if (_forceTcpRelay || !to.isV4()) {
+			return false;
+		}
+		const auto addr = reinterpret_cast<const sockaddr*>(&to);
+		if (id < -1) {
+			Mutex::Lock lock(_natSocketsLock);
+			auto i = _natSockets.find(id);
+			return i != _natSockets.end() && _phy.udpSend(i->second, addr, data, size);
+		}
+		auto sock = reinterpret_cast<PhySocket*>(id);
+		return _binder.isUdpSocketValid(sock) && _phy.udpSend(sock, addr, data, size);
+	}
+
 	inline void phyOnDatagram(
 		PhySocket* sock,
 		void** uptr,
@@ -3599,11 +3728,15 @@ class OneServiceImpl : public OneService {
 		}
 		Metrics::udp_recv += len;
 		const uint64_t now = OSUtils::now();
-		if ((len >= 16) && (reinterpret_cast<const InetAddress*>(from)->ipScope() == InetAddress::IP_SCOPE_GLOBAL)) {
+		const int64_t local = *uptr ? *static_cast<const int64_t*>(*uptr) : reinterpret_cast<int64_t>(sock);
+		if (_node->nat.stunReply(local, InetAddress(from), data, len, now)) {
+			return;
+		}
+		if (local > 0 && (len >= 16) && (reinterpret_cast<const InetAddress*>(from)->ipScope() == InetAddress::IP_SCOPE_GLOBAL)) {
 			_lastDirectReceiveFromGlobal = now;
 		}
 		const ZT_ResultCode rc = _node->processWirePacket(
-			nullptr, now, reinterpret_cast<int64_t>(sock), reinterpret_cast<const struct sockaddr_storage*>(from), data,
+			nullptr, now, local, reinterpret_cast<const struct sockaddr_storage*>(from), data,
 			len, &_nextBackgroundTaskDeadline);
 		if (ZT_ResultCode_isFatal(rc)) {
 			char tmp[256];
@@ -4384,6 +4517,9 @@ class OneServiceImpl : public OneService {
 		unsigned int len,
 		unsigned int ttl)
 	{
+		if (localSocket < -1) {
+			return sendUdp(localSocket, InetAddress(addr), data, len) ? 0 : -1;
+		}
 #ifdef ZT_TCP_FALLBACK_RELAY
 		if (_allowTcpFallbackRelay) {
 			if (addr->ss_family == AF_INET) {
