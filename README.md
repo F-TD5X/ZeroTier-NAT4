@@ -1,3 +1,7 @@
+> This is a custom build based on zerotier-one commit 899352e38405968516bb12a770f0ac02f6058fa8. Adding support of hole punching between NAT4 hosts. Mostly just add the birthday attack.
+> It'll create at most 128 sockets and 512 packets per attempt. And compatible with origional controllers, planets and mooons.
+> Note hole punching between NAT4 hosts will cause bigger stress on the router. And may cause you got block or QoS by ISP. Use at your own risk.
+
 # ZeroTier - Global Area Networking
 
 ## Quick Links
