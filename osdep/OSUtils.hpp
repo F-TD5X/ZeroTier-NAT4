@@ -225,7 +225,7 @@ class OSUtils {
 		SystemTimeToFileTime(&st, &ft);
 		tmp.LowPart = ft.dwLowDateTime;
 		tmp.HighPart = ft.dwHighDateTime;
-		return (int64_t)(((tmp.QuadPart - 116444736000000000LL) / 10000L) + st.wMilliseconds);
+		return (int64_t)((tmp.QuadPart - 116444736000000000LL) / 10000L);
 #else
 		struct timeval tv;
 		gettimeofday(&tv, (struct timezone*)0);
