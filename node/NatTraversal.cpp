@@ -278,7 +278,7 @@ bool NatTraversal::sharedAddress(const InetAddress& endpoint, int64_t now) const
 
 bool NatTraversal::canStart(const Peer& peer, const Candidate& c, int64_t now) const
 {
-	if (!recent(now, c.introduced, HintLife) || now < c.retry || !c.relay || peer.hasLivePath(now) || !eligible(peer, c.network)) {
+	if (!recent(now, c.introduced, HintLife) || !c.relay || peer.hasLivePath(now) || !eligible(peer, c.network)) {
 		return false;
 	}
 	const auto root = _node.RR->topology->getPeerNoCache(c.root);
@@ -291,15 +291,7 @@ bool NatTraversal::canStart(const Peer& peer, const Candidate& c, int64_t now) c
 			return false;
 		}
 	}
-	if (sharedAddress(c.endpoint, now)) {
-		return false;
-	}
-	for (const auto& other : _candidates) {
-		if (now < other.second.retry && other.second.endpoint.ipsEqual(c.endpoint)) {
-			return false;
-		}
-	}
-	return true;
+	return !sharedAddress(c.endpoint, now);
 }
 
 void NatTraversal::start(const Address& peer, const Candidate& c, int64_t now)
@@ -320,6 +312,8 @@ void NatTraversal::finish(int64_t now, bool failed)
 	c.previousNonce = s.remoteNonce;
 	c.firstFrame = c.lastFrame = 0;
 	if (failed) {
+		// During the retry delay, answer a peer's offer only after a new introduction.
+		c.introduced = 0;
 		c.retry = now + 60000 * std::min(15u, 1u << c.failures);
 		c.failures = std::min(4u, c.failures + 1);
 	}

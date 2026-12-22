@@ -95,7 +95,9 @@ The service uses these defaults when you omit the settings from `local.conf`.
 
 Both peers must agree before the service contacts STUN servers. Each server sees your public IP address and UDP port. Use up to four `host:port` entries or set `stunServers` to `[]` to use only ZeroTier address reports.
 
-Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total. Retry delays increase from one minute to 15 minutes while relay traffic continues.
+Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total.
+
+The service waits one to 15 minutes before it retries a failed connection. Each peer has its own retry timer, even when peers share a public IP address. During this delay, the service can answer an offer from that peer after a new introduction from a root or moon.
 
 Set `enhancedNatTraversal` to `false` to disable all extra attempts. Set `allowSecondaryPort` to `false` to use only existing sockets. Forced TCP relay, low-bandwidth mode and multipath bonding disable the feature. Check the connection with `zerotier-cli peers`.
 

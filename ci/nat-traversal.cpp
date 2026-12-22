@@ -267,9 +267,9 @@ struct Station : NatTraversal::Transport {
 	SharedPtr<Peer> peer() const { return node->RR->topology->getPeerNoCache(other->node->identity().address()); }
 };
 
-enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly };
+enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly, SharedGateway, MissedFirstHint };
 
-void simulate(const std::array<std::string, 3>& keys, Mapping left, Mapping right, Case test, bool expectDirect)
+void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping right, Case test, bool expectDirect)
 {
 	Controller controller;
 	controller.isPublic = test == Public;
@@ -289,14 +289,14 @@ void simulate(const std::array<std::string, 3>& keys, Mapping left, Mapping righ
 	for (auto e : {&moon, &a, &b}) CHECK(e->node->RR->topology->addWorld(nullptr, world, true));
 	CHECK(moon.node->RR->topology->amUpstream());
 	auto flush = [&] {
-		for (unsigned i = 0; !a.inbox.empty() || !b.inbox.empty() || !moon.inbox.empty(); ++i) {
+		for (unsigned i = 0; !moon.other->inbox.empty() || !b.inbox.empty() || !moon.inbox.empty(); ++i) {
 			CHECK(i < 100);
 			moon.drain();
-			a.drain();
+			moon.other->drain();
 			b.drain();
 		}
 	};
-	for (auto e : {&a, &b}) {
+	auto join = [&](Station* e) {
 		if (test == SharedIP) now += ZT_IDENTITY_VALIDATION_SOURCE_RATE_LIMIT;
 		e->node->nat.configure((e == &a && test == Stock) || test == Off ? nullptr : e, test != NoPool);
 		e->node->RR->topology->getPeerNoCache(root.identity.address())->sendHELLO(nullptr, 1, rootIP, now);
@@ -305,9 +305,43 @@ void simulate(const std::array<std::string, 3>& keys, Mapping left, Mapping righ
 		e->tick();
 		flush();
 		CHECK(e->node->online() && e->node->network(nwid)->status() == ZT_NETWORK_STATUS_OK);
-		if (test == Cold) continue;
+		if (test == Cold) return;
 		const auto id = Identity(e->other->node->RR->publicIdentityStr);
 		e->node->RR->topology->addPeer(nullptr, SharedPtr<Peer>(new Peer(e->node->RR, e->node->identity(), id)));
+	};
+	join(&a);
+	join(&b);
+	if (test == SharedGateway || test == MissedFirstHint) {
+		// Fail once, then retry with a different peer behind the same NAT or a fresh introduction.
+		Station sibling(keys[3].c_str(), a.ip, left, 32000);
+		if (test == SharedGateway) {
+			now += ZT_IDENTITY_VALIDATION_SOURCE_RATE_LIMIT;
+			sibling.root = &moon;
+			sibling.other = &b;
+			moon.other = b.other = &sibling;
+			CHECK(sibling.node->RR->topology->addWorld(nullptr, world, true));
+			join(&sibling);
+			const auto id = Identity(sibling.node->RR->publicIdentityStr);
+			b.node->RR->topology->addPeer(nullptr, SharedPtr<Peer>(new Peer(b.node->RR, b.node->identity(), id)));
+			sibling.blocked = true;
+		}
+		else {
+			a.dropHints = true;
+		}
+		now += 2000;
+		moon.other->frame(nwid);
+		flush();
+		for (int elapsed = 0; elapsed < 13000; elapsed += 60, now += 60) {
+			moon.other->tick();
+			b.tick();
+			flush();
+		}
+		CHECK(b.extra && !b.node->nat.active() && !b.peer()->hasLivePath(now));
+		CHECK(test == SharedGateway ? b.probes > 0 : !a.extra);
+		moon.other = b.other = &a;
+		b.extra = 0;
+		a.frames = b.frames = 0;
+		if (test == MissedFirstHint) now += ZT_MIN_UNITE_INTERVAL;
 	}
 	a.blocked = test == Blocked || test == Revoked || test == Rebind || test == NoStun || test == BadBinding || test == Exhausted || test == Retry;
 	if (test == Gaps) {
@@ -326,11 +360,12 @@ void simulate(const std::array<std::string, 3>& keys, Mapping left, Mapping righ
 	if (test == LowBandwidth) a.node->setLowBandwidthMode(true);
 	if (test == PoolOnly) a.loseCommit = b.forcePool = true;
 	now += 2000;
+	const auto previousHints = b.node->_stats.inVerbCounts[Packet::VERB_RENDEZVOUS];
 	a.frame(nwid);
 	if (test != OneWay && test != Cold) b.frame(nwid);
 	flush();
 	CHECK(b.frames == 1 && a.frames == (test == OneWay || test == Cold ? 0u : 1u));
-	CHECK(b.node->_stats.inVerbCounts[Packet::VERB_RENDEZVOUS] == (test == MissingHint ? 0u : 1u));
+	CHECK(b.node->_stats.inVerbCounts[Packet::VERB_RENDEZVOUS] == previousHints + (test == MissingHint ? 0u : 1u));
 	if (test == Stale) now += 30000;
 	if (test == Filter) a.filter = true;
 	for (int elapsed = 0; elapsed < 13000; elapsed += 60, now += 60) {
@@ -475,7 +510,7 @@ int main()
 {
 	setbuf(stdout, nullptr);
 	birthdayModel();
-	std::array<std::string, 3> keys;
+	std::array<std::string, 4> keys;
 	for (auto& key : keys) {
 		Identity id;
 		id.generate();
@@ -507,4 +542,6 @@ int main()
 	simulate(keys, Stable, Cluster, PoolOnly, true);
 	simulate(keys, Stable, Random, Blocked, false);
 	simulate(keys, Sequence, Random, Blocked, false);
+	simulate(keys, Stable, Cluster, SharedGateway, true);
+	simulate(keys, Stable, Cluster, MissedFirstHint, true);
 }
