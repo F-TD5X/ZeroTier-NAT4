@@ -60,10 +60,16 @@ class NatTraversal {
 		int64_t socket, time;
 		InetAddress destination, external;
 	};
+	struct Introduction {
+		Address root;
+		InetAddress endpoint;
+		int64_t time;
+	};
 	struct Candidate {
 		Address root;
 		SharedPtr<Path> relay;
 		InetAddress endpoint;
+		std::vector<Introduction> reports;
 		int64_t introduced = 0, firstFrame = 0, lastFrame = 0, retry = 0;
 		uint64_t network = 0, previousNonce = 0;
 		unsigned int failures = 0;
@@ -85,14 +91,19 @@ class NatTraversal {
 	struct Binding {
 		InetAddress server;
 		std::array<uint8_t, 12> id;
-		int64_t sent = 0;
+		int64_t sent = 0, nextSend = 0;
+		unsigned int attempts = 0;
 		bool done = false;
+	};
+	struct Endpoint {
+		InetAddress address;
+		unsigned int nextPort = 0;
 	};
 	struct Session {
 		Address peer;
 		uint64_t network = 0, localNonce = 0, remoteNonce = 0;
 		Route relay;
-		InetAddress endpoint;
+		std::vector<Endpoint> endpoints;
 		int64_t start = 0, nextControl = 0, agreed = 0, probing = 0, confirmed = 0;
 		int64_t nextTick = 0, nextChallenge = 0, nextCredentials = 0;
 		unsigned int sent = 0, burst = 0, index = 0;
@@ -106,11 +117,14 @@ class NatTraversal {
 		SharedPtr<Path> verified;
 		uint64_t replyId = 0, requestId = 0;
 		bool pool = false, remoteVerified = false;
+		bool hasAddress(const InetAddress& address) const;
 	};
 
 	Candidate* candidate(const Address& peer);
 	bool eligible(const Peer& peer, uint64_t network) const;
 	bool sharedAddress(const InetAddress& endpoint, int64_t now) const;
+	bool localAddress(const InetAddress& endpoint, int64_t now) const;
+	void addEndpoint(const Introduction& report, int64_t now);
 	bool canStart(const Peer& peer, const Candidate& c, int64_t now) const;
 	void start(const Address& peer, const Candidate& c, int64_t now);
 	void finish(int64_t now, bool failed);
@@ -119,6 +133,7 @@ class NatTraversal {
 	void closeUnusedSockets();
 	void observe(const Observation& sample);
 	Mapping estimate(int64_t now) const;
+	void requestIntroductions(void* tPtr, const Peer& peer, int64_t now);
 	void discover(void* tPtr, int64_t now);
 	void schedule(int64_t now);
 	bool send(void* tPtr, const Route& route, const void* data, unsigned int len);

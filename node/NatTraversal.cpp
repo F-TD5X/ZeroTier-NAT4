@@ -18,6 +18,7 @@ constexpr uint32_t StunCookie = 0x2112a442;
 constexpr int64_t HintLife = 30000;
 constexpr int64_t SampleLife = 600000;
 constexpr unsigned int Batch = 6;
+constexpr unsigned int MaxAddresses = 8;
 
 bool recent(int64_t now, int64_t then, int64_t limit)
 {
@@ -86,6 +87,11 @@ bool NatTraversal::temporary(int64_t socket) const
 		std::find(_session.sockets.begin(), _session.sockets.end(), socket) != _session.sockets.end();
 }
 
+bool NatTraversal::Session::hasAddress(const InetAddress& address) const
+{
+	return std::any_of(endpoints.begin(), endpoints.end(), [&](const Endpoint& endpoint) { return endpoint.address.ipsEqual(address); });
+}
+
 bool NatTraversal::allowDatagram(int64_t socket, const InetAddress& from, const void* data, unsigned int len) const
 {
 	if (socket >= -1) {
@@ -109,7 +115,7 @@ bool NatTraversal::allowDatagram(int64_t socket, const InetAddress& from, const 
 		return len >= ZT_PROTO_MIN_PACKET_LENGTH && Address(bytes + ZT_PACKET_IDX_SOURCE, ZT_ADDRESS_LENGTH) == _session.peer &&
 			Packet(data, len).isEncrypted();
 	}
-	if (!temporary(socket) || !from.ipsEqual(_session.endpoint) ||
+	if (!temporary(socket) || !_session.hasAddress(from) ||
 		(len != ZT_PACKET_IDX_PAYLOAD + MessageSize && len != ZT_PROTO_VERB_OK_IDX_PAYLOAD + MessageSize)) {
 		return false;
 	}
@@ -177,6 +183,7 @@ NatTraversal::Mapping NatTraversal::estimate(int64_t now) const
 	int ports[3] = {};
 	unsigned int count = 0;
 	InetAddress external;
+	bool multipleIPs = false;
 	for (auto i = _samples.rbegin(); i != _samples.rend() && count < 3; ++i) {
 		if (i->socket != _session.relay.socket || !recent(now, i->time, SampleLife)) {
 			continue;
@@ -184,13 +191,17 @@ NatTraversal::Mapping NatTraversal::estimate(int64_t now) const
 		if (!count) {
 			external = i->external;
 		}
-		if (!external.ipsEqual(i->external)) {
-			continue;
+		else if (!external.ipsEqual(i->external)) {
+			multipleIPs = true;
 		}
 		ports[count++] = i->external.port();
 	}
 	if (count != 3 || !usablePort(ports[0])) {
 		return {};
+	}
+	// Ports from different public addresses do not form one allocation sequence.
+	if (multipleIPs) {
+		return {Random, ports[0], 0};
 	}
 	const int delta = ports[0] - ports[1];
 	if (delta == ports[1] - ports[2]) {
@@ -224,11 +235,21 @@ void NatTraversal::introduce(const Address& peer, const Address& root, const Sha
 	if (!c) {
 		return;
 	}
+	const auto now = _node.now();
+	auto& reports = c->reports;
+	reports.erase(std::remove_if(reports.begin(), reports.end(), [&](const Introduction& report) {
+		return !recent(now, report.time, HintLife) || report.endpoint.ipsEqual(endpoint);
+	}), reports.end());
+	if (reports.size() == MaxAddresses) {
+		reports.erase(reports.begin());
+	}
+	reports.push_back({root, endpoint, now});
 	if (_session.peer == peer) {
-		if (c->root != root || c->endpoint == endpoint) {
-			return;
+		// Keep control traffic on the original relay while collecting other addresses.
+		if (_session.probing && !_session.chosen.socket) {
+			addEndpoint(reports.back(), now);
 		}
-		finish(_node.now(), false);
+		return;
 	}
 	if (c->endpoint && !c->endpoint.ipsEqual(endpoint)) {
 		c->retry = 0;
@@ -237,7 +258,7 @@ void NatTraversal::introduce(const Address& peer, const Address& root, const Sha
 	c->root = root;
 	c->relay = path;
 	c->endpoint = endpoint;
-	c->introduced = _node.now();
+	c->introduced = now;
 }
 
 void NatTraversal::relayed(const Address& peer, uint64_t network)
@@ -276,6 +297,26 @@ bool NatTraversal::sharedAddress(const InetAddress& endpoint, int64_t now) const
 	});
 }
 
+bool NatTraversal::localAddress(const InetAddress& endpoint, int64_t now) const
+{
+	for (const auto& local : _node.directPaths()) {
+		if (local.ipsEqual(endpoint)) {
+			return true;
+		}
+	}
+	return sharedAddress(endpoint, now);
+}
+
+void NatTraversal::addEndpoint(const Introduction& report, int64_t now)
+{
+	auto& s = _session;
+	if (s.endpoints.size() < MaxAddresses && recent(now, report.time, HintLife) &&
+		_node.RR->topology->role(report.root) != ZT_PEER_ROLE_LEAF &&
+		!s.hasAddress(report.endpoint) && !localAddress(report.endpoint, now)) {
+		s.endpoints.push_back({report.endpoint});
+	}
+}
+
 bool NatTraversal::canStart(const Peer& peer, const Candidate& c, int64_t now) const
 {
 	if (!recent(now, c.introduced, HintLife) || !c.relay || peer.hasLivePath(now) || !eligible(peer, c.network)) {
@@ -286,12 +327,7 @@ bool NatTraversal::canStart(const Peer& peer, const Candidate& c, int64_t now) c
 		!root->hasLivePath(now, c.relay->localSocket(), c.relay->address())) {
 		return false;
 	}
-	for (const auto& local : _node.directPaths()) {
-		if (local.ipsEqual(c.endpoint)) {
-			return false;
-		}
-	}
-	return !sharedAddress(c.endpoint, now);
+	return !localAddress(c.endpoint, now);
 }
 
 void NatTraversal::start(const Address& peer, const Candidate& c, int64_t now)
@@ -301,7 +337,7 @@ void NatTraversal::start(const Address& peer, const Candidate& c, int64_t now)
 	s.network = c.network;
 	s.start = now;
 	s.relay = {c.relay->localSocket(), c.relay->address()};
-	s.endpoint = c.endpoint;
+	s.endpoints.push_back({c.endpoint});
 	Utils::getSecureRandom(&s.localNonce, sizeof(s.localNonce));
 }
 
@@ -439,7 +475,7 @@ bool NatTraversal::handleEcho(void* tPtr, const Packet& packet, const SharedPtr<
 		return true;
 	}
 
-	if ((kind != Probe && kind != Confirm) || !s.probing || !path->address().ipsEqual(s.endpoint) || !usablePort(path->address().port()) ||
+	if ((kind != Probe && kind != Confirm) || !s.probing || !s.hasAddress(path->address()) || !usablePort(path->address().port()) ||
 		(path->localSocket() != s.relay.socket && !temporary(path->localSocket()) && !s.chosen.matches(*path))) {
 		return true;
 	}
@@ -552,6 +588,34 @@ bool NatTraversal::stunReply(int64_t socket, const InetAddress& from, const void
 	return true;
 }
 
+void NatTraversal::requestIntroductions(void* tPtr, const Peer& peer, int64_t now)
+{
+	// Relaying a packet through another root triggers its normal RENDEZVOUS exchange.
+	auto& s = _session;
+	const auto primary = _candidates.at(s.peer).root;
+	for (const auto& address : _node.RR->topology->upstreamAddresses()) {
+		if (address == primary) {
+			continue;
+		}
+		const auto root = _node.RR->topology->getPeerNoCache(address);
+		if (!root) {
+			continue;
+		}
+		for (const auto& path : root->paths(now)) {
+			if (path->localSocket() <= 0 || !publicV4(path->address()) || !root->hasActivePathTo(now, path->address())) {
+				continue;
+			}
+			Packet packet(s.peer, _node.identity().address(), Packet::VERB_NOP);
+			packet.armor(peer.key(), true, false, peer.aesKeysIfSupported(), peer.identity());
+			send(tPtr, {path->localSocket(), path->address()}, packet.data(), packet.size());
+			break;
+		}
+		if (s.burst >= Batch) {
+			break;
+		}
+	}
+}
+
 void NatTraversal::discover(void* tPtr, int64_t now)
 {
 	auto& s = _session;
@@ -575,15 +639,17 @@ void NatTraversal::discover(void* tPtr, int64_t now)
 	}
 	if (now - s.agreed < 2000) {
 		for (auto& b : s.bindings) {
-			if (!b.sent) {
+			if (!b.done && b.attempts < 3 && now >= b.nextSend) {
 				Buffer<20> msg;
 				msg.append((uint32_t)0x00010000);
 				msg.append(StunCookie);
 				msg.append(b.id.data(), 12);
-				b.sent = now;
-				if (!send(tPtr, {s.relay.socket, b.server}, msg.data(), msg.size())) {
-					b.done = true;
+				if (!b.sent) {
+					b.sent = now;
 				}
+				b.nextSend = now + (b.attempts == 0 ? 500 : 1000);
+				++b.attempts;
+				send(tPtr, {s.relay.socket, b.server}, msg.data(), msg.size());
 				return;
 			}
 		}
@@ -600,6 +666,10 @@ void NatTraversal::schedule(int64_t now)
 {
 	auto& s = _session;
 	s.probing = now;
+	const auto& reports = _candidates.at(s.peer).reports;
+	for (auto it = reports.rbegin(); it != reports.rend(); ++it) {
+		addEndpoint(*it, now);
+	}
 	auto& ports = s.ports;
 	auto add = [&](int port) {
 		if (usablePort(port) && std::find(ports.begin(), ports.end(), port) == ports.end()) {
@@ -635,7 +705,7 @@ void NatTraversal::schedule(int64_t now)
 			add(s.remote.port - i);
 		}
 	}
-	add(s.endpoint.port());
+	add(s.endpoints.front().address.port());
 	if (s.local.mode == Unknown && s.remote.mode == Unknown) {
 		return;
 	}
@@ -660,11 +730,16 @@ void NatTraversal::probe(void* tPtr, const Peer& peer, int64_t now)
 	if (s.local.mode == Stable && s.remote.mode != Stable && now - s.probing < 1600) {
 		return;
 	}
-	const unsigned int count = s.pool ? PoolSize + 1 : (unsigned int)s.ports.size();
+	const unsigned int addresses = (unsigned int)s.endpoints.size();
+	const unsigned int count = s.pool ? PoolSize + 1 : std::min(Guesses, (unsigned int)s.ports.size() * addresses);
 	const unsigned int rounds = count == Guesses ? 1 : 3;
 	for (unsigned int n = 0; n < Batch && s.burst < Batch && s.index < count * rounds && s.sent < PacketLimit - 16; ++n) {
-		const unsigned int index = s.index++ % count;
-		Route target{s.relay.socket, s.endpoint};
+		const unsigned int index = s.index % count;
+		// Rotate socket assignments on each pass through the pool.
+		const unsigned int address = (s.pool ? index + s.index / count : index) % addresses;
+		++s.index;
+		auto& endpoint = s.endpoints[address];
+		Route target{s.relay.socket, endpoint.address};
 		if (s.pool && index) {
 			if (index > s.sockets.size()) {
 				const auto socket = _transport->openSocket(s.relay.socket);
@@ -676,7 +751,18 @@ void NatTraversal::probe(void* tPtr, const Peer& peer, int64_t now)
 			}
 			target.socket = s.sockets[index - 1];
 		}
-		target.address.setPort(s.ports[s.pool ? 0 : index]);
+		// Swap the first guess with this address's reported port to avoid duplicates.
+		const auto portIndex = endpoint.nextPort++ % s.ports.size();
+		int port = s.ports[portIndex];
+		if (s.remote.mode == Unknown || s.remote.mode == Random) {
+			if (!portIndex) {
+				port = endpoint.address.port();
+			}
+			else if (port == (int)endpoint.address.port()) {
+				port = s.ports.front();
+			}
+		}
+		target.address.setPort(port);
 		request(tPtr, peer, Probe, target);
 		if (s.index % count == 0) {
 			break;
@@ -756,7 +842,7 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 	if (s.agreed && s.agreedSent && !s.classified) {
 		discover(tPtr, now);
 	}
-	if (s.classified && sharedAddress(s.endpoint, now)) {
+	if (s.classified && sharedAddress(s.endpoints.front().address, now)) {
 		finish(now, true);
 		return false;
 	}
@@ -766,8 +852,9 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 			request(tPtr, *peer, Offer, s.relay);
 		}
 		else {
-			if (!s.remoteReady) {
-				s.agreedSent = request(tPtr, *peer, Agree, s.relay) || s.agreedSent;
+			if (!s.remoteReady && request(tPtr, *peer, Agree, s.relay) && !s.agreedSent) {
+				s.agreedSent = true;
+				requestIntroductions(tPtr, *peer, now);
 			}
 			if (s.classified) {
 				s.readySent = request(tPtr, *peer, Ready, s.relay) || s.readySent;

@@ -80,7 +80,9 @@ The Windows, Linux and macOS services can try additional UDP ports for authorize
 
 The service waits for at least one second of relayed traffic and a recent IPv4 address from a root or moon. Traffic in one direction is sufficient. The peers keep the relay available until they verify a direct path.
 
-The peers use public port reports to predict the next port or try nearby ports. If one peer has a stable port, the other can open multiple UDP sockets. The stable peer tries up to 384 ports to find a match. Two routers that assign random ports can still require a relay. When both peers lack enough reports or share a public IP address, they use only observed endpoints.
+The peers use public port reports to predict the next port or try nearby ports. If the last three reports for a socket show different public IPs, the service treats the mapping as unpredictable. If one peer has a stable mapping, the other can open multiple UDP sockets. Two routers that assign random ports can still require a relay.
+
+The service requests introductions from other connected roots and moons. It shares up to 384 guesses across up to eight public IPv4 addresses from recent introductions. If both peers lack enough reports, they try only the reported address and port pairs. The service skips extra attempts to its own public IP.
 
 The service uses these defaults when you omit the settings from `local.conf`.
 
@@ -93,7 +95,7 @@ The service uses these defaults when you omit the settings from `local.conf`.
 }
 ```
 
-Both peers must agree before the service contacts STUN servers. Each server sees your public IP address and UDP port. Use up to four `host:port` entries or set `stunServers` to `[]` to use only ZeroTier address reports.
+Both peers must agree before the service contacts STUN servers. Each server sees your public IP address and UDP port. The service retries unanswered requests up to twice within two seconds. Use up to four `host:port` entries or set `stunServers` to `[]` to use only ZeroTier address reports.
 
 Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total.
 
