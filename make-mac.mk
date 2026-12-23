@@ -125,6 +125,7 @@ rustybits/target/rustybits.a:	FORCE
 	cd rustybits && MACOSX_DEPLOYMENT_TARGET=$(MACOS_VERSION_MIN) cargo build --target=x86_64-apple-darwin $(EXTRA_CARGO_FLAGS)
 	cd rustybits && MACOSX_DEPLOYMENT_TARGET=$(MACOS_VERSION_MIN) cargo build --target=aarch64-apple-darwin $(EXTRA_CARGO_FLAGS)
 	cd rustybits && lipo -create target/x86_64-apple-darwin/$(RUST_VARIANT)/librustybits.a target/aarch64-apple-darwin/$(RUST_VARIANT)/librustybits.a -output target/librustybits.a
+	@test -f rustybits/target/rustybits.h || (cd rustybits && CARGO_MANIFEST_DIR="$$PWD" CARGO_PKG_NAME=rustybits "$$(ls -t target/$(RUST_VARIANT)/build/rustybits-*/build-script-build | head -n1)")
 
 zerotier-idtool: one
 
