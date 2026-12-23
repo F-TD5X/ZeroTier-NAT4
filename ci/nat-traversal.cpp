@@ -474,12 +474,16 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 		a.extra = b.extra = 0;
 		unsigned attempts = 1;
 		int64_t ended = now - 2000;
-		const int delays[] = {0, 60, 120, 240, 480, 900, 900};
+		const int delays[] = {0, 5, 10, 20, 30, 30, 30};
+		const auto peerA = moon.node->RR->topology->getPeerNoCache(a.node->identity().address());
+		const auto peerB = moon.node->RR->topology->getPeerNoCache(b.node->identity().address());
 		bool running = false;
-		for (int t = 0; attempts < 7 && t < 3000000; t += 60, now += 60) {
+		for (int t = 0; attempts < 7 && t < 200000; t += 60, now += 60) {
 			if (t % 6000 == 0) {
 				a.frame(nwid);
 				b.frame(nwid);
+				// Supply fresh introductions so the moon's 30-second interval does not mask the retry timer.
+				if (!running) peerA->introduce(nullptr, now, peerB);
 				flush();
 			}
 			a.tick();
@@ -492,7 +496,7 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 			}
 			if (!running && a.node->nat.active()) {
 				CHECK(now - ended >= delays[attempts] * 1000 - 200);
-				CHECK(now - ended < delays[attempts] * 1000 + 31000);
+				CHECK(now - ended < delays[attempts] * 1000 + 200);
 				++attempts;
 				running = true;
 			}

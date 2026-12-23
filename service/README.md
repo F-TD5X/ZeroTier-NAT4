@@ -99,7 +99,9 @@ Both peers must agree before the service contacts STUN servers. Each server sees
 
 Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total.
 
-The service waits one to 15 minutes before it retries a failed connection. Each peer has its own retry timer, even when peers share a public IP address. During this delay, the service can answer an offer from that peer after a new introduction from a root or moon.
+Each peer has its own retry timer, even when peers share a public IP address. After consecutive failures, the service waits 5, 10, then 20 seconds. It waits 30 seconds after each later failure.
+
+A retry also needs recent relayed traffic and a new introduction from a root or moon. Each relay can introduce the same pair only once every 30 seconds, so the actual wait can be longer. After a new introduction, the service can answer the peer's offer even if the timer is still running.
 
 Set `enhancedNatTraversal` to `false` to disable all extra attempts. Set `allowSecondaryPort` to `false` to use only existing sockets. Forced TCP relay, low-bandwidth mode and multipath bonding disable the feature. Check the connection with `zerotier-cli peers`.
 

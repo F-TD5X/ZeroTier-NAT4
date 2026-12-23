@@ -350,8 +350,8 @@ void NatTraversal::finish(int64_t now, bool failed)
 	if (failed) {
 		// During the retry delay, answer a peer's offer only after a new introduction.
 		c.introduced = 0;
-		c.retry = now + 60000 * std::min(15u, 1u << c.failures);
-		c.failures = std::min(4u, c.failures + 1);
+		c.retry = now + std::min(30000u, 5000u << c.failures);
+		c.failures = std::min(3u, c.failures + 1);
 	}
 	else {
 		c.retry = 0;
