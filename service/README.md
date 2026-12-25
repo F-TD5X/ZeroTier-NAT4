@@ -97,7 +97,9 @@ The service uses these defaults when you omit the settings from `local.conf`.
 
 Both peers must agree before the service contacts STUN servers. Each server sees your public IP address and UDP port. The service retries unanswered requests up to twice within two seconds. Use up to four `host:port` entries or set `stunServers` to `[]` to use only ZeroTier address reports.
 
-Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 10 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total.
+When both peers support a timed start, the peer with the lower ZeroTier address sends a start message through the relay. It waits for half the estimated round trip before sending probes. The other peer starts when the message arrives. Older peers use the original ready exchange. For small sets of ports, the second and third probe rounds start at least 0.5 and 1.5 seconds after the first. A full set of 384 guesses still gets one pass.
+
+Each node can try one peer at a time. Each attempt can send up to 512 additional packets over 15 seconds and open up to 128 temporary sockets. The service can keep one extra socket per direct peer, up to 32 in total.
 
 Each peer has its own retry timer, even when peers share a public IP address. After consecutive failures, the service waits 5, 10, then 20 seconds. It waits 30 seconds after each later failure.
 

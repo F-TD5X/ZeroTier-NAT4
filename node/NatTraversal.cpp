@@ -19,6 +19,23 @@ constexpr int64_t HintLife = 30000;
 constexpr int64_t SampleLife = 600000;
 constexpr unsigned int Batch = 6;
 constexpr unsigned int MaxAddresses = 8;
+constexpr unsigned int RttUnitMs = 4;
+constexpr uint8_t UnknownRtt = 255;
+
+uint8_t relayRtt(const Path& path)
+{
+	const auto ms = path.latency();
+	return ms == 0xffff ? UnknownRtt : (uint8_t)std::min(254u, (ms + RttUnitMs / 2) / RttUnitMs);
+}
+
+int64_t startDelay(const Path& path, uint8_t remote)
+{
+	const auto local = relayRtt(path);
+	if (local == UnknownRtt) {
+		return remote == UnknownRtt ? 0 : remote * RttUnitMs;
+	}
+	return remote == UnknownRtt ? local * RttUnitMs : (local + remote) * RttUnitMs / 2;
+}
 
 bool recent(int64_t now, int64_t then, int64_t limit)
 {
@@ -90,6 +107,11 @@ bool NatTraversal::temporary(int64_t socket) const
 bool NatTraversal::Session::hasAddress(const InetAddress& address) const
 {
 	return std::any_of(endpoints.begin(), endpoints.end(), [&](const Endpoint& endpoint) { return endpoint.address.ipsEqual(address); });
+}
+
+bool NatTraversal::Session::hasOtherPath(const Peer& peer, int64_t now) const
+{
+	return peer.hasLivePath(now) && !(verified && peer.hasLivePath(now, chosen.socket, chosen.address));
 }
 
 bool NatTraversal::allowDatagram(int64_t socket, const InetAddress& from, const void* data, unsigned int len) const
@@ -336,6 +358,7 @@ void NatTraversal::start(const Address& peer, const Candidate& c, int64_t now)
 	s.peer = peer;
 	s.network = c.network;
 	s.start = now;
+	s.readyToSend = peer < _node.identity().address() ? TimedReady : NoReady;
 	s.relay = {c.relay->localSocket(), c.relay->address()};
 	s.endpoints.push_back({c.endpoint});
 	Utils::getSecureRandom(&s.localNonce, sizeof(s.localNonce));
@@ -393,7 +416,7 @@ bool NatTraversal::request(void* tPtr, const Peer& peer, Kind kind, const Route&
 	packet.append((uint8_t)kind);
 	packet.append((uint8_t)mapping.mode);
 	packet.append((uint8_t)(mapping.step + 16));
-	packet.append((uint8_t)0);
+	packet.append((uint8_t)(kind == TimedReady ? relayRtt(*_candidates.at(s.peer).relay) : 0));
 	packet.append(s.network);
 	packet.append(s.localNonce);
 	packet.append(s.remoteNonce);
@@ -425,7 +448,7 @@ bool NatTraversal::handleEcho(void* tPtr, const Packet& packet, const SharedPtr<
 	const uint64_t sender = packet.at<uint64_t>(pos + 16);
 	const uint64_t receiver = packet.at<uint64_t>(pos + 24);
 	const int port = packet.at<uint16_t>(pos + 32);
-	if (!packet.isEncrypted() || !sender || !network || packet[pos + 7] || mode > Random || std::abs(step) > 16 ||
+	if (!packet.isEncrypted() || !sender || !network || (packet[pos + 7] && kind != TimedReady) || mode > Random || std::abs(step) > 16 ||
 		(mode == Sequential) != (step != 0) || (mode == Unknown ? port != 0 : !usablePort(port))) {
 		return true;
 	}
@@ -443,7 +466,7 @@ bool NatTraversal::handleEcho(void* tPtr, const Packet& packet, const SharedPtr<
 		}
 	}
 	if (s.peer != peer->address() || network != s.network || !recent(now, s.start, Duration) || !eligible(*peer, network) ||
-		(!s.confirmed && peer->hasLivePath(now))) {
+		(!s.confirmed && s.hasOtherPath(*peer, now))) {
 		return true;
 	}
 
@@ -459,7 +482,10 @@ bool NatTraversal::handleEcho(void* tPtr, const Packet& packet, const SharedPtr<
 			return true;
 		}
 		if ((kind == Offer || kind == Agree) && mode == Unknown) {
-			s.remoteNonce = sender;
+			if (!s.remoteNonce) {
+				s.remoteNonce = sender;
+				s.nextControl = 0;
+			}
 			if (kind == Agree && !s.agreed) {
 				s.agreed = now;
 			}
@@ -468,9 +494,24 @@ bool NatTraversal::handleEcho(void* tPtr, const Packet& packet, const SharedPtr<
 			mode == s.remote.mode && port == s.remote.port && step == s.remote.step) {
 			s.remoteVerified = true;
 		}
-		else if (kind == Ready && s.agreed && sender == s.remoteNonce && !s.remoteReady) {
+		else if (s.agreed && sender == s.remoteNonce && !s.remoteReady) {
+			if (kind == TimedReady && s.readyToSend == NoReady) {
+				s.readyToSend = Start;
+				s.startDelay = startDelay(*path, packet[pos + 7]);
+			}
+			else if (kind == Start && s.readyToSend == TimedReady && s.readySent) {
+				s.readyToSend = NoReady;
+			}
+			else if (kind == Ready) {
+				s.readyToSend = Ready;
+				s.readySent = false;
+			}
+			else {
+				return true;
+			}
 			s.remote = {static_cast<Mode>(mode), port, step};
 			s.remoteReady = true;
+			s.nextControl = 0;
 		}
 		return true;
 	}
@@ -665,7 +706,7 @@ void NatTraversal::discover(void* tPtr, int64_t now)
 void NatTraversal::schedule(int64_t now)
 {
 	auto& s = _session;
-	s.probing = now;
+	s.probing = now + s.startDelay;
 	const auto& reports = _candidates.at(s.peer).reports;
 	for (auto it = reports.rbegin(); it != reports.rend(); ++it) {
 		addEndpoint(*it, now);
@@ -727,13 +768,15 @@ void NatTraversal::probe(void* tPtr, const Peer& peer, int64_t now)
 		return;
 	}
 	// Let the other side open its mappings before the stable socket tries random ports.
-	if (s.local.mode == Stable && s.remote.mode != Stable && now - s.probing < 1600) {
-		return;
-	}
+	const int64_t delay = s.local.mode == Stable && s.remote.mode != Stable ? 1600 : 0;
 	const unsigned int addresses = (unsigned int)s.endpoints.size();
 	const unsigned int count = s.pool ? PoolSize + 1 : std::min(Guesses, (unsigned int)s.ports.size() * addresses);
+	constexpr int64_t roundStart[] = {0, 500, 1500};
 	const unsigned int rounds = count == Guesses ? 1 : 3;
-	for (unsigned int n = 0; n < Batch && s.burst < Batch && s.index < count * rounds && s.sent < PacketLimit - 16; ++n) {
+	if (s.index >= count * rounds || now - s.probing < delay + roundStart[s.index / count]) {
+		return;
+	}
+	for (unsigned int n = 0; n < Batch && s.burst < Batch && s.sent < PacketLimit - 16; ++n) {
 		const unsigned int index = s.index % count;
 		// Rotate socket assignments on each pass through the pool.
 		const unsigned int address = (s.pool ? index + s.index / count : index) % addresses;
@@ -803,7 +846,7 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 		return false;
 	}
 	const auto peer = _node.RR->topology->getPeerNoCache(s.peer);
-	const bool live = peer && peer->hasLivePath(now);
+	const bool live = peer && s.hasOtherPath(*peer, now);
 	if (!peer || !eligible(*peer, s.network) || !recent(now, s.start, Duration) ||
 		_node.RR->topology->role(_candidates.at(s.peer).root) == ZT_PEER_ROLE_LEAF ||
 		(live && !s.confirmed) || (s.confirmed && !recent(now, s.confirmed, 750))) {
@@ -819,7 +862,7 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 		// Keep the relay until both sides have verified the selected path.
 		if (now >= s.nextControl) {
 			request(tPtr, *peer, Commit, s.relay);
-			s.nextControl = now + 240;
+			s.nextControl = now + 500;
 		}
 		if (!s.confirmed && s.remoteVerified) {
 			activate(tPtr, *peer);
@@ -846,8 +889,8 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 		finish(now, true);
 		return false;
 	}
-	if (now >= s.nextControl && (!s.probing || now - s.probing < 1200)) {
-		s.nextControl = now + 360;
+	if (now >= s.nextControl && (!s.probing || now - s.probing < 3000)) {
+		s.nextControl = now + 600;
 		if (!s.remoteNonce) {
 			request(tPtr, *peer, Offer, s.relay);
 		}
@@ -856,15 +899,15 @@ bool NatTraversal::tick(void* tPtr, int64_t now)
 				s.agreedSent = true;
 				requestIntroductions(tPtr, *peer, now);
 			}
-			if (s.classified) {
-				s.readySent = request(tPtr, *peer, Ready, s.relay) || s.readySent;
+			if (s.classified && s.readyToSend != NoReady) {
+				s.readySent = request(tPtr, *peer, s.readyToSend, s.relay) || s.readySent;
 			}
 		}
 	}
 	if (s.remoteReady && s.readySent && !s.probing) {
 		schedule(now);
 	}
-	if (s.probing) {
+	if (s.probing && now >= s.probing) {
 		probe(tPtr, *peer, now);
 	}
 	return true;

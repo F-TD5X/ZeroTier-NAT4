@@ -101,6 +101,10 @@ struct Station : NatTraversal::Transport {
 	bool blocked = false, dropHints = false, dropStun = false, noSockets = false, corrupt = false;
 	bool filter = false, noServers = false, forcePool = false;
 	bool mixedReports = false, loseFirstStun = false;
+	bool loseStart = false, legacyReady = false, sentCommit = false;
+	int64_t relayDelay = 0, firstStart = 0;
+	std::deque<std::pair<int64_t, Packet>> delayed;
+	std::vector<int64_t> probeTimes;
 	std::map<InetAddress, std::pair<int64_t, std::vector<uint8_t>>> firstStun;
 	std::vector<Datagram> controls;
 	bool direct = false, badBinding = false, loseAgreement = false, loseCommit = false;
@@ -230,6 +234,7 @@ struct Station : NatTraversal::Transport {
 		if (to != rootIP) {
 			CHECK((to.ipsEqual(other->ip) || to.ipsEqual(other->peerIP)) && to.port() >= 1024);
 			++probes;
+			probeTimes.push_back(now);
 			guesses.insert(to.port());
 			targets.insert(to);
 			if (probes <= loss) {
@@ -237,17 +242,40 @@ struct Station : NatTraversal::Transport {
 				return true;
 			}
 		}
-		else if ((loseAgreement || loseCommit) && len == ZT_PACKET_IDX_PAYLOAD + 34) {
+		else if (len == ZT_PACKET_IDX_PAYLOAD + 34) {
 			Packet clear(packet);
 			CHECK(clear.dearmor(peer()->key(), peer()->aesKeys(), other->node->identity()));
-			if (loseAgreement && clear[ZT_PACKET_IDX_PAYLOAD + 4] == 2) {
+			const auto kind = clear[ZT_PACKET_IDX_PAYLOAD + 4];
+			if (kind == 7 && legacyReady) {
+				clear[ZT_PACKET_IDX_PAYLOAD + 4] = 3;
+				clear[ZT_PACKET_IDX_PAYLOAD + 7] = 0;
+				clear.newInitializationVector();
+				clear.armor(peer()->key(), true, false, peer()->aesKeysIfSupported(), node->identity());
+				packet = clear;
+			}
+			if (kind == 8) {
+				if (!firstStart) firstStart = now;
+				if (loseStart) {
+					loseStart = false;
+					return true;
+				}
+			}
+			if (loseAgreement && kind == 2) {
 				loseAgreement = false;
 				return true;
 			}
-			if (loseCommit && clear[ZT_PACKET_IDX_PAYLOAD + 4] == 6) {
-				loseCommit = false;
-				return true;
+			if (kind == 6) {
+				sentCommit = true;
+				if (loseCommit) {
+					loseCommit = false;
+					return true;
+				}
 			}
+		}
+		if (to == rootIP && relayDelay) {
+			CHECK(socket == 1);
+			delayed.emplace_back(now + relayDelay, packet);
+			return true;
 		}
 		if (to == rootIP && controls.size() < 4) {
 			packet.incrementHops();
@@ -271,6 +299,11 @@ struct Station : NatTraversal::Transport {
 
 	void tick()
 	{
+		while (!delayed.empty() && delayed.front().first <= now) {
+			const auto& packet = delayed.front().second;
+			wire(1, rootIP, packet.data(), packet.size());
+			delayed.pop_front();
+		}
 		CHECK(node->processBackgroundTasks(nullptr, now, &deadline) == ZT_RESULT_OK);
 		if (node->nat.active()) CHECK(deadline == now + ZT_CORE_TIMER_TASK_GRANULARITY);
 	}
@@ -284,7 +317,7 @@ struct Station : NatTraversal::Transport {
 	SharedPtr<Peer> peer() const { return node->RR->topology->getPeerNoCache(other->node->identity().address()); }
 };
 
-enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly, SharedGateway, MissedFirstHint, AlternateIP, MixedReports, StunRetry, LateIP, StaleIP };
+enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly, SharedGateway, MissedFirstHint, AlternateIP, MixedReports, StunRetry, LateIP, StaleIP, SlowRelay, LostStart, Legacy, OtherPath };
 
 void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping right, Case test, bool expectDirect)
 {
@@ -350,7 +383,7 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 		now += 2000;
 		moon.other->frame(nwid);
 		flush();
-		for (int elapsed = 0; elapsed < 13000; elapsed += 60, now += 60) {
+		for (int elapsed = 0; elapsed < NatTraversal::Duration + 3000; elapsed += 60, now += 60) {
 			moon.other->tick();
 			b.tick();
 			flush();
@@ -410,9 +443,22 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 			flush();
 		}
 	}
+	Station& coordinator = a.node->address() < b.node->address() ? a : b;
+	if (test == SlowRelay || test == LostStart) {
+		coordinator.loseStart = test == LostStart;
+		for (auto e : {&a, &b}) {
+			e->relayDelay = 180;
+			auto path = e->node->RR->topology->getPath(1, rootIP);
+			const unsigned int rtt = test == SlowRelay ? 180 : (e == &coordinator ? 120 : 240);
+			path->updateLatency(path->latency() == 0xffff ? rtt : 2 * rtt - path->latency(), now);
+			CHECK(path->latency() == rtt);
+		}
+	}
+	if (test == Legacy) coordinator.other->legacyReady = true;
+	if (test == OtherPath) a.relayDelay = b.relayDelay = 180;
 	if (test == Stale) now += 30000;
 	if (test == Filter) a.filter = true;
-	for (int elapsed = 0; elapsed < 13000; elapsed += 60, now += 60) {
+	for (int elapsed = 0; elapsed < NatTraversal::Duration + 3000; elapsed += 60, now += 60) {
 		if (test == LateIP && elapsed == (expectDirect ? 2400 : 4200)) {
 			CHECK(b.probes && a.node->nat.active());
 			if (!expectDirect) CHECK(a.probes > 0);
@@ -427,6 +473,18 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 		a.tick();
 		b.tick();
 		flush();
+		if (test == OtherPath && (a.sentCommit || b.sentCommit)) {
+			Station& e = a.sentCommit ? a : b;
+			CHECK(e.node->nat.active() && !e.peer()->hasLivePath(now));
+			const auto path = e.node->RR->topology->getPath(1, InetAddress("13.1.1.2/9993"));
+			path->received(now);
+			e.peer()->received(nullptr, path, 0, 1, 0, Packet::VERB_OK, 2, Packet::VERB_ECHO, false, nwid, ZT_QOS_NO_FLOW);
+			now += ZT_CORE_TIMER_TASK_GRANULARITY;
+			e.tick();
+			CHECK(!e.node->nat.active());
+			CHECK(e.peer()->getAppropriatePath(now, false) == path);
+			return;
+		}
 		if (elapsed < 1000) CHECK(!a.extra && !b.extra);
 		if (test == PoolOnly) {
 			const auto receiveA = a.frames, receiveB = b.frames;
@@ -436,11 +494,31 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 			CHECK(a.frames == receiveA + 1 && b.frames == receiveB + 1);
 		}
 	}
+	CHECK(test != OtherPath);
 	const bool direct = a.peer()->hasLivePath(now) && b.peer()->hasLivePath(now);
 	printf("NAT %d/%d case %d direct %d, packets %u/%u, STUN %u/%u, sockets %u/%u\n", left, right, test, direct, a.extra, b.extra, a.stun, b.stun, a.peak, b.peak);
 	if (direct != expectDirect) fprintf(stderr, "live %d/%d retained %zu/%zu\n", a.peer()->hasLivePath(now), b.peer()->hasLivePath(now), a.sockets.size(), b.sockets.size());
 	CHECK(direct == expectDirect);
 	CHECK(!a.node->nat.active() && !b.node->nat.active());
+	if (test == NoServers) {
+		for (auto e : {&a, &b}) {
+			const auto& times = e->probeTimes;
+			CHECK(times.size() == 3);
+			CHECK(times[1] - times[0] >= 500 && times[1] - times[0] < 500 + ZT_CORE_TIMER_TASK_GRANULARITY);
+			CHECK(times[2] - times[0] >= 1500 && times[2] - times[0] < 1500 + ZT_CORE_TIMER_TASK_GRANULARITY);
+		}
+	}
+	if (test == SlowRelay || test == LostStart) {
+		CHECK(coordinator.firstStart && !coordinator.other->firstStart && !coordinator.loseStart);
+		for (auto e : {&a, &b}) {
+			const auto path = e->peer()->getAppropriatePath(now, false);
+			CHECK(path && e->node->nat.pinned(path->localSocket(), path->address()));
+		}
+		CHECK(!a.probeTimes.empty() && !b.probeTimes.empty());
+		CHECK(coordinator.probeTimes.front() - coordinator.firstStart == 180);
+		CHECK(coordinator.other->probeTimes.front() - coordinator.firstStart == (test == LostStart ? 840 : 240));
+	}
+	if (test == Legacy) CHECK(!a.firstStart && !b.firstStart);
 	if (test == StunRetry) CHECK(a.stun == 6 && b.stun == 6);
 	if (test == NoStun) CHECK(a.stun == 9 && b.stun == 9);
 	if (test == MixedReports) CHECK(a.guesses.size() == NatTraversal::Guesses && !a.peak);
@@ -577,6 +655,7 @@ int main()
 		key = id.toString(true, str);
 	}
 	simulate(keys, Sequence, Sequence, Normal, true);
+	for (auto scenario : {SlowRelay, LostStart, Legacy, OtherPath}) simulate(keys, Sequence, Sequence, scenario, true);
 	simulate(keys, Sequence, Sequence, OneWay, true);
 	simulate(keys, Sequence, Sequence, NoPool, true);
 	simulate(keys, Stable, Stable, Normal, true);

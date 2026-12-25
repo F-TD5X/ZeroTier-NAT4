@@ -31,7 +31,7 @@ class NatTraversal {
 	static constexpr unsigned int RetainedLimit = 32;
 	static constexpr unsigned int PacketLimit = 512;
 	static constexpr unsigned int Guesses = 384;
-	static constexpr int64_t Duration = 10000;
+	static constexpr int64_t Duration = 15000;
 
 	explicit NatTraversal(Node& node) : _node(node) {}
 	void configure(Transport* transport, bool extraSockets);
@@ -49,7 +49,7 @@ class NatTraversal {
 	bool handleEcho(void* tPtr, const Packet& packet, const SharedPtr<Peer>& peer, const SharedPtr<Path>& path);
 
   private:
-	enum Kind : uint8_t { Offer = 1, Agree, Ready, Probe, Confirm, Commit };
+	enum Kind : uint8_t { NoReady = 0, Offer = 1, Agree, Ready, Probe, Confirm, Commit, TimedReady, Start };
 	enum Mode : uint8_t { Unknown, Stable, Sequential, Clustered, Random };
 	struct Mapping {
 		Mode mode = Unknown;
@@ -108,6 +108,8 @@ class NatTraversal {
 		int64_t nextTick = 0, nextChallenge = 0, nextCredentials = 0;
 		unsigned int sent = 0, burst = 0, index = 0;
 		bool resolving = true, agreedSent = false, readySent = false, classified = false, remoteReady = false;
+		Kind readyToSend = NoReady;
+		int64_t startDelay = 0;
 		Mapping local, remote;
 		std::vector<Binding> bindings;
 		std::vector<int64_t> sockets;
@@ -118,6 +120,7 @@ class NatTraversal {
 		uint64_t replyId = 0, requestId = 0;
 		bool pool = false, remoteVerified = false;
 		bool hasAddress(const InetAddress& address) const;
+		bool hasOtherPath(const Peer& peer, int64_t now) const;
 	};
 
 	Candidate* candidate(const Address& peer);
