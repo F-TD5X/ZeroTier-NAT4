@@ -297,13 +297,18 @@ struct Station : NatTraversal::Transport {
 		}
 	}
 
-	void tick()
+	void deliver()
 	{
 		while (!delayed.empty() && delayed.front().first <= now) {
 			const auto& packet = delayed.front().second;
 			wire(1, rootIP, packet.data(), packet.size());
 			delayed.pop_front();
 		}
+	}
+
+	void tick()
+	{
+		deliver();
 		CHECK(node->processBackgroundTasks(nullptr, now, &deadline) == ZT_RESULT_OK);
 		if (node->nat.active()) CHECK(deadline == now + ZT_CORE_TIMER_TASK_GRANULARITY);
 	}
@@ -319,7 +324,8 @@ struct Station : NatTraversal::Transport {
 
 enum Case { Normal, Blocked, OneWay, MissingHint, NoStun, Stock, NoPool, BadControl, Revoked, Rebind, SharedIP, Gaps, Loss, LostAgree, Exhausted, BadBinding, Retry, Public, Cold, Stale, Filter, NoServers, LowBandwidth, Off, Disable, Replay, PoolOnly, SharedGateway, MissedFirstHint, AlternateIP, MixedReports, StunRetry, LateIP, StaleIP, SlowRelay, LostStart, Legacy, OtherPath };
 
-void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping right, Case test, bool expectDirect)
+void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping right, Case test, bool expectDirect,
+	unsigned coordinatorRtt = 180, unsigned followerRtt = 180)
 {
 	Controller controller;
 	controller.isPublic = test == Public;
@@ -445,11 +451,12 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 	}
 	Station& coordinator = a.node->address() < b.node->address() ? a : b;
 	if (test == SlowRelay || test == LostStart) {
+		printf("Relay RTT %u/%u ms, lost first Start: %d\n", coordinatorRtt, followerRtt, test == LostStart);
 		coordinator.loseStart = test == LostStart;
 		for (auto e : {&a, &b}) {
-			e->relayDelay = 180;
+			e->relayDelay = (coordinatorRtt + followerRtt) / 2;
 			auto path = e->node->RR->topology->getPath(1, rootIP);
-			const unsigned int rtt = test == SlowRelay ? 180 : (e == &coordinator ? 120 : 240);
+			const unsigned int rtt = e == &coordinator ? coordinatorRtt : followerRtt;
 			path->updateLatency(path->latency() == 0xffff ? rtt : 2 * rtt - path->latency(), now);
 			CHECK(path->latency() == rtt);
 		}
@@ -458,7 +465,15 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 	if (test == OtherPath) a.relayDelay = b.relayDelay = 180;
 	if (test == Stale) now += 30000;
 	if (test == Filter) a.filter = true;
-	for (int elapsed = 0; elapsed < NatTraversal::Duration + 3000; elapsed += 60, now += 60) {
+	const int tick = ZT_CORE_TIMER_TASK_GRANULARITY;
+	const int step = a.relayDelay % tick ? 5 : tick;
+	for (int elapsed = 0; elapsed < NatTraversal::Duration + 3000; elapsed += step, now += step) {
+		if (elapsed % tick) {
+			a.deliver();
+			b.deliver();
+			flush();
+			continue;
+		}
 		if (test == LateIP && elapsed == (expectDirect ? 2400 : 4200)) {
 			CHECK(b.probes && a.node->nat.active());
 			if (!expectDirect) CHECK(a.probes > 0);
@@ -515,8 +530,10 @@ void simulate(const std::array<std::string, 4>& keys, Mapping left, Mapping righ
 			CHECK(path && e->node->nat.pinned(path->localSocket(), path->address()));
 		}
 		CHECK(!a.probeTimes.empty() && !b.probeTimes.empty());
-		CHECK(coordinator.probeTimes.front() - coordinator.firstStart == 180);
-		CHECK(coordinator.other->probeTimes.front() - coordinator.firstStart == (test == LostStart ? 840 : 240));
+		const auto delay = coordinator.relayDelay;
+		const auto sent = coordinator.firstStart + (test == LostStart ? 600 : 0);
+		CHECK(coordinator.probeTimes.front() - coordinator.firstStart == (delay + tick - 1) / tick * tick);
+		CHECK(coordinator.other->probeTimes.front() - sent == (delay / tick + 1) * tick);
 	}
 	if (test == Legacy) CHECK(!a.firstStart && !b.firstStart);
 	if (test == StunRetry) CHECK(a.stun == 6 && b.stun == 6);
@@ -655,7 +672,11 @@ int main()
 		key = id.toString(true, str);
 	}
 	simulate(keys, Sequence, Sequence, Normal, true);
-	for (auto scenario : {SlowRelay, LostStart, Legacy, OtherPath}) simulate(keys, Sequence, Sequence, scenario, true);
+	for (unsigned rtt : {180, 200, 225, 250}) {
+		for (auto scenario : {SlowRelay, LostStart}) simulate(keys, Sequence, Sequence, scenario, true, rtt, rtt);
+	}
+	simulate(keys, Sequence, Sequence, LostStart, true, 120, 240);
+	for (auto scenario : {Legacy, OtherPath}) simulate(keys, Sequence, Sequence, scenario, true);
 	simulate(keys, Sequence, Sequence, OneWay, true);
 	simulate(keys, Sequence, Sequence, NoPool, true);
 	simulate(keys, Stable, Stable, Normal, true);
